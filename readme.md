@@ -31,8 +31,9 @@ and adds full high-bit-depth and float support.
 * Every frame of a super or vector clip must be made with the same arguments, and the vector clips passed
   to one filter together must match each other, including the `chroma` setting they were analysed with.
   Splicing clips made with different settings is not supported: filters stop with an error instead.
-* The attached frame properties use the prefix `MVUtensils` by default. Every function accepts a
-  `prefix` argument to change it, which lets two independent MVUtensils graphs coexist on one clip.
+* The attached frame properties use the prefix `MVUtensils` by default. Every function that works with
+  super or vector clips accepts a `prefix` argument to change it, which lets two independent MVUtensils
+  graphs coexist on one clip.
 * Motion vectors are stored as frame properties: `<prefix>AnalysisVectors` (an int array where the
   low 32 bits hold *x* and the high 32 bits hold *y*) and `<prefix>AnalysisSAD` (the per-block SAD).
 * On x86-64 the plugin is built for several instruction-set levels (baseline, AVX2 and znver4) and the
@@ -127,10 +128,10 @@ Only `Analyse` uses the full hierarchical pyramid (`Super(..., onelevel=False)`,
 
 ## Common parameters
 
-`prefix` is accepted by every function; `thscd1`/`thscd2` are accepted by the consumer filters
-(`Compensate`, `Degrain`, `Flow`, `FlowInter`, `FlowFPS`, `FlowBlur`, the mask functions and
-`SCDetection`). They behave identically everywhere and, to avoid repetition, are listed here once
-and omitted from the per-function tables below.
+`prefix` is accepted by every function that works with super or vector clips; `thscd1`/`thscd2` are
+accepted by the consumer filters (`Compensate`, `Degrain`, `Flow`, `FlowInter`, `FlowFPS`, `FlowBlur`,
+the mask functions, `SCDetection` and `DepanAnalyse`). They behave identically everywhere and, to avoid
+repetition, are listed here once and omitted from the per-function tables below.
 
 | Parameter | Type | Options (Default) | Description |
 | --- | --- | --- | --- |
@@ -548,10 +549,11 @@ core.mvu.SCDetection(vnode clip, vnode vectors[, int thscd1=400, float thscd2=51
 ## Depan functions
 
 The Depan filters deal with **global** (whole-frame) motion — camera pan, zoom and rotation —
-rather than the per-block local motion the rest of MVUtensils estimates. They are carried over from
-mvtools largely unchanged, with fixed edge handling, float support and minor speedups. Fine-grained
-parameter meanings also match the mvtools `MDepan*`
-filters in the [mvtools2 documentation](https://github.com/pinterf/mvtools/blob/mvtools-pfmod/Documentation/mvtools2.html).
+rather than the per-block local motion the rest of MVUtensils estimates. They come from the DePan plugin
+and mvtools' `MDepan` and keep their parameters, which are described in more detail in the
+[DePan documentation](https://github.com/pinterf/mvtools/blob/mvtools-pfmod/Doc_Depan/depan.html) and, for `MDepan`, the
+[mvtools2 documentation](https://github.com/pinterf/mvtools/blob/mvtools-pfmod/Documentation/mvtools2.html).
+What works differently here is listed in `changes.rst`.
 
 They work in two stages:
 
@@ -579,7 +581,7 @@ Measures each frame's global motion (pan, optional zoom) directly from the image
 it as frame properties. Outputs a *data* clip for `DepanStabilise`/`DepanCompensate`.
 
 ```py
-core.mvu.DepanEstimate(vnode clip[, float trust=4.0, int winx=0, int winy=0, int wleft=-1, int wtop=-1, int dxmax=-1, int dymax=-1, float zoommax=1.0, float stab=1.0, float pixaspect=1.0, bint info=False, bint show=False, bint fields=False, bint tff=False])
+core.mvu.DepanEstimate(vnode clip[, float trust=4.0, int winx=0, int winy=0, int wleft=-1, int wtop=-1, int dxmax=-1, int dymax=-1, float zoommax=1.0, float stab=1.0, float pixaspect=1.0, bint info=False, bint show=False, bint fields=False, bint tff=None])
 ```
 
 | Parameter | Type | Options (Default) | Description |
@@ -589,12 +591,13 @@ core.mvu.DepanEstimate(vnode clip[, float trust=4.0, int winx=0, int winy=0, int
 | winx / winy | int | (0 = auto) | Size of the analysis window; 0 picks a sensible size. |
 | wleft / wtop | int | (-1 = centre) | Top-left corner of the analysis window; -1 centres it. |
 | dxmax / dymax | int | (-1 = auto) | Maximum expected horizontal / vertical motion in pixels. |
-| zoommax | float | (1.0) | Maximum expected zoom factor; 1.0 = pan only, no zoom. |
-| stab | float | (1.0) | Stability / smoothing factor of the estimate. |
+| zoommax | float | 1.0 or more (1.0) | Maximum expected zoom factor; 1.0 = pan only, no zoom. |
+| stab | float | 0 or more (1.0) | How much a large shift lowers the trust compared to `trust`; 0 = not at all. |
 | pixaspect | float | (1.0) | Pixel aspect ratio. |
 | info | bint | (False) | Overlay the numeric estimate on the frame. |
-| show | bint | (False) | Visualise the estimated motion. |
-| fields / tff | bint | (False) | Field-based handling and top-field-first. |
+| show | bint | (False) | Draw the correlation surface over the analysis window. |
+| fields | bint | (False) | The clip consists of separate fields. |
+| tff | bint | (from `_Field`) | Whether the top field comes first. Overrides the `_Field` property, and is needed if the clip doesn't have it. |
 
 ### DepanAnalyse
 
@@ -602,22 +605,23 @@ Fits a single global transform (pan, optional zoom and rotation) to the per-bloc
 an MVUtensils `vectors` clip, producing the same kind of *data* clip as `DepanEstimate`.
 
 ```py
-core.mvu.DepanAnalyse(vnode clip, vnode vectors[, vnode mask=None, bint zoom=True, bint rot=True, float pixaspect=1.0, float error=15.0, bint info=False, float wrong=10.0, float zerow=0.05, int thscd1=400, float thscd2=51, bint fields=False, bint tff=False])
+core.mvu.DepanAnalyse(vnode clip, vnode vectors[, vnode mask=None, bint zoom=True, bint rot=True, float pixaspect=1.0, float error=15.0, bint info=False, float wrong=10.0, float zerow=0.05, int thscd1=400, float thscd2=51, bint fields=False, bint tff=None, str prefix="MVUtensils"])
 ```
 
 | Parameter | Type | Options (Default) | Description |
 | --- | --- | --- | --- |
 | clip | 8–16 bit integer or 32 bit float, GRAY/YUV | | Source clip (passed through; carries the data). |
-| vectors | vnode | (required) | MVUtensils vector clip whose block vectors are fitted. |
-| mask | vnode | (None) | Optional mask selecting which regions of the field to trust: each block is weighted by the mask value at its centre (8–16 bit integer or 32 bit float, first plane only; full weight at the maximum value or 1.0). |
+| vectors | vnode | (required) | MVUtensils vector clip whose block vectors are fitted. It must be made with `delta=1` or `-1` from a clip with the same dimensions as `clip`. |
+| mask | vnode | (None) | Optional mask selecting which regions of the field to trust: each block is weighted by the mask value at its centre (8–16 bit integer or 32 bit float, first plane only; full weight at the maximum value or 1.0). Without one the outermost blocks are ignored, 4 on each side or fewer on small grids. If the blocks used are spread over less than about an eighth of the picture's size, only the shift is measured. |
 | zoom | bint | (True) | Also estimate global zoom. |
 | rot | bint | (True) | Also estimate global rotation. |
 | pixaspect | float | (1.0) | Pixel aspect ratio. |
 | error | float | (15.0) | Error limit for accepting the global fit. |
-| wrong | float | (10.0) | Weight/penalty for vectors that disagree with the global motion. |
-| zerow | float | (0.05) | Weight given to the zero vector in the fit. |
+| wrong | float | (10.0) | Blocks whose vector differs from the average of the 8 around it by more than this many pixels are ignored. |
+| zerow | float | (0.05) | Weight of blocks with a zero vector, which uniform areas and overlays have even if the camera moves. If more than half of the blocks with any detail have one, the camera probably stands still, so they count more then, and fully from 80% on (not between fields of opposite parity). |
 | info | bint | (False) | Overlay the numeric estimate on the frame. |
-| fields / tff | bint | (False) | Field-based handling and top-field-first. |
+| fields | bint | (False) | The clip consists of separate fields. |
+| tff | bint | (from `_Field`) | Whether the top field comes first. Overrides the `_Field` property, and is needed if the clip doesn't have it. |
 
 ### DepanStabilise
 
@@ -626,30 +630,31 @@ the inverse transform to remove camera shake while preserving intentional motion
 stabilised video.
 
 ```py
-core.mvu.DepanStabilise(vnode clip, vnode data[, float cutoff=1.0, float damping=0.9, float initzoom=1.0, bint addzoom=False, int prev=0, int next=0, int mirror=0, int blur=0, float dxmax=60.0, float dymax=30.0, float zoommax=1.05, float rotmax=1.0, int subpixel=2, float pixaspect=1.0, int fitlast=0, float tzoom=3.0, bint info=False, int method=0, bint fields=False])
+core.mvu.DepanStabilise(vnode clip, vnode data[, float cutoff=1.0, float damping=0.9, float initzoom=1.0, bint addzoom=False, int prev=0, int next=0, int mirror=0, int blur=0, float dxmax=60.0, float dymax=30.0, float zoommax=1.05, float rotmax=1.0, int subpixel=2, float pixaspect=1.0, int fitlast=0, float tzoom=3.0, bint info=False, int method=0, bint fields=False, bint tff=None])
 ```
 
 | Parameter | Type | Options (Default) | Description |
 | --- | --- | --- | --- |
 | clip | 8–16 bit integer or 32 bit float, GRAY/YUV | | Clip to stabilise. |
 | data | vnode | (required) | Global-motion data from `DepanEstimate`/`DepanAnalyse`. |
-| cutoff | float | (1.0) | Cutoff frequency (Hz) of the stabilisation filter; lower = smoother, slower correction. |
+| cutoff | float | (1.0) | Cutoff frequency (Hz) of the stabilisation filter; lower = smoother, slower correction. With `method=0` the motion of the last 6 seconds has to be known (15 with 0.5, 30 with 0.3) and that of the next 0.5 / `cutoff` seconds, so a low cutoff makes seeking slower. |
 | damping | float | (0.9) | Damping ratio of the filter. |
-| initzoom | float | (1.0) | Constant zoom applied to help hide exposed borders. |
-| addzoom | bint | (False) | Automatically add zoom to hide exposed borders. |
+| initzoom | float | (1.0) | Constant zoom applied to help hide exposed borders. Values below 1 shrink the picture instead, except with `addzoom`, where they count as 1. |
+| addzoom | bint | (False) | Automatically add zoom to hide exposed borders. It looks up to `tzoom` / 2 seconds ahead, so the zoom changes slowly and is there in time. |
 | prev / next | int | (0) | Maximum number of previous / following frames to fill exposed borders from; the best-centred and nearest of them is used. |
 | mirror | int | 0–15 (0) | Fill exposed borders by mirroring (bitmask of edges: 1=top, 2=bottom, 4=left, 8=right). |
 | blur | int | (0) | Blur width applied to the mirrored border region. |
-| dxmax / dymax | float | (60.0 / 30.0) | Maximum correction in pixels. |
-| zoommax | float | (1.05) | Maximum zoom correction. |
-| rotmax | float | (1.0) | Maximum rotation correction in degrees. |
+| dxmax / dymax | float | (60.0 / 30.0) | Approximate limit of the correction in pixels (`method=0` only). Larger ones are reduced, to 1.5 times the limit at most. If it's negative, the stabilisation starts over at a frame whose correction would go beyond it. |
+| zoommax | float | (1.05) | Approximate limit of the zoom on top of `initzoom`, 0 or 1 = no zoom. A stronger one is reduced to about the geometric mean of both. Negative works like with `dxmax`. With `method=1` it only limits `addzoom`. |
+| rotmax | float | (1.0) | Approximate limit of the rotation in degrees (`method=0` only). A stronger one is reduced to the geometric mean of both. Negative works like with `dxmax`. |
 | subpixel | int | 0–2 (2) | Subpixel interpolation: 0=none, 1=bilinear, 2=bicubic. |
 | pixaspect | float | (1.0) | Pixel aspect ratio. |
-| fitlast | int | (0) | Number of trailing frames specially fitted for the clip end. |
+| fitlast | int | (0) | Number of frames at the end of the clip over which the correction is faded out (`method=0` only). |
 | tzoom | float | (3.0) | Time in seconds over which the adaptive zoom (`addzoom`) is smoothed. With `addzoom` it must be at least 4/fps, i.e. at least one frame. |
 | info | bint | (False) | Overlay diagnostic info on the frame. |
-| method | int | (0) | Stabilisation method variant. |
-| fields | bint | (False) | Field-based handling. |
+| method | int | 0–1 (0) | 0 = inertial smoothing of the motion so far; 1 = average position of the frames up to 1 / (4 · `cutoff`) seconds before and after each frame. |
+| fields | bint | (False) | The clip consists of separate fields. |
+| tff | bint | (from `_Field`) | Whether the top field comes first, which only matters for `prev` and `next`. Overrides the `_Field` property, and is needed if the clip doesn't have it. |
 
 ### DepanCompensate
 
@@ -657,7 +662,7 @@ Warps each frame by the global motion in a `data` clip (scaled by `offset`) — 
 or reproduce a camera move, or to align frames. Outputs the warped video.
 
 ```py
-core.mvu.DepanCompensate(vnode clip, vnode data[, float offset=0.0, int subpixel=2, float pixaspect=1.0, bint matchfields=True, int mirror=0, int blur=0, bint info=False, bint fields=False, bint tff=False])
+core.mvu.DepanCompensate(vnode clip, vnode data[, float offset=0.0, int subpixel=2, float pixaspect=1.0, bint matchfields=True, int mirror=0, int blur=0, bint info=False, bint fields=False, bint tff=None])
 ```
 
 | Parameter | Type | Options (Default) | Description |
@@ -671,4 +676,5 @@ core.mvu.DepanCompensate(vnode clip, vnode data[, float offset=0.0, int subpixel
 | mirror | int | 0–15 (0) | Fill exposed borders by mirroring (bitmask of edges: 1=top, 2=bottom, 4=left, 8=right). |
 | blur | int | (0) | Blur width applied to the mirrored border region. |
 | info | bint | (False) | Overlay diagnostic info on the frame. |
-| fields / tff | bint | (False) | Field-based handling and top-field-first. |
+| fields | bint | (False) | The clip consists of separate fields. |
+| tff | bint | (from `_Field`) | Whether the top field comes first. Overrides the `_Field` property, and is needed if the clip doesn't have it. |

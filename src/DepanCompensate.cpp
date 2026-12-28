@@ -85,8 +85,8 @@ static const VSFrame *VS_CC depanCompensateGetFrame(int ndest, int activationRea
         transform trsum;
 
         const VSFrame *src = nullptr;
+        const VSFrame *cur = nullptr; // clip frame ndest, whose place src is moved to
         VSFrame *dst = nullptr;
-        const VSFrame *temp = nullptr;
 
         try {
             for (int n = start + 1; n <= end; n++) {
@@ -118,23 +118,30 @@ static const VSFrame *VS_CC depanCompensateGetFrame(int ndest, int activationRea
                     sumtransform(&trsum, &tr, &trsum);
             }
 
-            if (d->fields && d->matchfields) {
-                temp = vsapi->getFrameFilter(ndest, d->clip, frameCtx);
-                bool top_field = GetTopField(temp, ndest, d->tff_exists, d->tff, true, vsapi);
-                vsapi->freeFrame(temp);
-                temp = nullptr;
+            src = vsapi->getFrameFilter(nsrc, d->clip, frameCtx);
+            cur = vsapi->getFrameFilter(ndest, d->clip, frameCtx);
 
-                // reverse 1 line motion correction if matchfields mode
-                trsum.dyc += top_field ? -0.5f : 0.5f;
+            float fieldShift = 0.0f;
+            if (d->fields && d->matchfields) {
+                // the motion data doesn't include the half line between fields of opposite parity, so add it back
+                fieldShift = FieldShift(src, nsrc, cur, ndest, d->tff_exists, d->tff, vsapi);
+                trsum.dyc += fieldShift;
             }
 
+            dst = vsapi->newVideoFrame(&d->vi->format, d->vi->width, d->vi->height, cur, core);
+            vsapi->freeFrame(cur);
+            cur = nullptr;
 
-            src = vsapi->getFrameFilter(nsrc, d->clip, frameCtx);
-            dst = vsapi->newVideoFrame(&d->vi->format, d->vi->width, d->vi->height, src, core);
+            if (d->fields && !d->matchfields) { // the picture isn't moved to the other field's lines
+                int err;
+                int64_t field = vsapi->mapGetInt(vsapi->getFramePropertiesRO(src), "_Field", 0, &err);
+                if (!err)
+                    vsapi->mapSetInt(vsapi->getFramePropertiesRW(dst), "_Field", field, maReplace);
+            }
 
             std::vector<int> work2width4356(2 * d->vi->width + 4356);
 
-            compensate_frame(src, dst, d->vi->format, trsum, d->subpixel, d->mirror, d->blur, true, work2width4356.data(), vsapi);
+            compensate_frame(src, dst, d->vi->format, trsum, d->subpixel, d->mirror, d->blur, true, work2width4356.data(), vsapi, fieldShift);
 
             vsapi->freeFrame(src);
             src = nullptr;
@@ -157,8 +164,8 @@ static const VSFrame *VS_CC depanCompensateGetFrame(int ndest, int activationRea
         } catch (const std::exception &e) {
             vsapi->setFilterError(("DepanCompensate: " + std::string(e.what())).c_str(), frameCtx);
             vsapi->freeFrame(src);
+            vsapi->freeFrame(cur);
             vsapi->freeFrame(dst);
-            vsapi->freeFrame(temp);
             return nullptr;
         }
     }

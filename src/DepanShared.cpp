@@ -6,6 +6,7 @@
 
 #include <VapourSynth4.h>
 
+#include "Common.h"
 #include "DepanShared.h"
 
 
@@ -141,6 +142,14 @@ void sumtransform(const transform *ta, const transform *tb, transform *tba) {
 }
 
 
+float FieldShift(const VSFrame *field, int n, const VSFrame *other, int nother, bool tff_exists, bool tff, const VSAPI *vsapi) {
+    const bool top_field = GetTopField(field, n, tff_exists, tff, true, vsapi);
+    if (top_field == GetTopField(other, nother, tff_exists, tff, true, vsapi))
+        return 0.0f;
+    return top_field ? 0.5f : -0.5f;
+}
+
+
 bool mapGetMotion(MotionData &m, const VSMap *props, const VSAPI *vsapi) {
     int err[5];
     float dx = vsapi->mapGetFloatSaturated(props, prop_Depan_dx, 0, &err[0]);
@@ -152,15 +161,13 @@ bool mapGetMotion(MotionData &m, const VSMap *props, const VSAPI *vsapi) {
     if (err[0] || err[1] || err[2] || err[3] || err[4])
         return false;
 
-    // Reject non-finite motion from an untrusted/corrupt data clip: it would poison the affine transform
-    // and reach an undefined float-to-int conversion in the compensate planes (pixel indexing there is
-    // already clamp-guarded, so this is UB in the cast only). A well-formed DepanAnalyse/DepanEstimate
-    // clip never produces these.
+    // Reject non-finite motion from an untrusted/corrupt data clip: it would poison the affine transform. A well-formed
+    // DepanAnalyse/DepanEstimate clip never produces these.
     if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(rot) || !std::isfinite(zoom))
         return false;
 
-    // Clamp finite magnitudes to values far beyond any real global motion, so the transformed source
-    // coordinates stay well within int range for the (int)floorf casts regardless of frame size.
+    // Clamp finite magnitudes to values far beyond any real global motion, so transforms can be added up without overflow.
+    // The positions calculated from them can still be too large for an int, which the kernels check (see LimitTransform).
     m.dx = std::clamp(dx, -1.0e6f, 1.0e6f);
     m.dy = std::clamp(dy, -1.0e6f, 1.0e6f);
     m.rot = std::clamp(rot, -3.6e5f, 3.6e5f);   // sin/cos already bound rot's effect; keep it sane

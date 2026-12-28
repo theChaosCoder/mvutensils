@@ -1,5 +1,5 @@
 [build-system]
-requires = ["meson-python", "VapourSynth>=74"]
+requires = ["meson-python", "VapourSynth>=77"]
 build-backend = "mesonpy"
 
 [project]
@@ -21,7 +21,7 @@ classifiers = [
     "Programming Language :: C++",
     "Topic :: Multimedia :: Video",
 ]
-dependencies = ["VapourSynth"]
+dependencies = ["VapourSynth>=77"]
 dynamic = ["version"]
 
 [project.urls]

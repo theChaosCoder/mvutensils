@@ -12,6 +12,7 @@
 #include "Common.h"
 #include "SuperPyramid.h"
 #include "MotionBlockPyramid.h"
+#include "SADFunctions.h"
 #include "DepanShared.h"
 
 constexpr char prop_DepanAnalyse_info[] = "DepanAnalyse_info";
@@ -32,6 +33,7 @@ struct DepanAnalyseData {
     int64_t thscd1 = 0;
     float thscd2 = 0;
     AnalysisGeometry geometry;
+    SADFunction SAD = nullptr;
     bool fields = false;
     bool tff = false;
     bool tff_exists = false;
@@ -67,68 +69,92 @@ static float MaskWeight(const uint8_t *maskp, ptrdiff_t pitch, int x, int y, con
 }
 
 
-static void TrasformUpdate(transform *tr, const float *blockDx, const float *blockDy, const int *blockX, const int *blockY, const float *blockWeight, int nBlkX, int nBlkY, float safety, bool ifZoom1, bool ifRot1, float *error1, float pixaspect) {
-    transform trderiv;
-    int n = nBlkX * nBlkY;
-    trderiv.dxc = 0;
-    trderiv.dxx = 0;
-    trderiv.dxy = 0;
-    trderiv.dyc = 0;
-    trderiv.dyx = 0;
-    trderiv.dyy = 0;
-    float norm = 0.1f;
-    float x2 = 0.1f;
-    float y2 = 0.1f;
-    float error2 = 0.1f;
-    for (int i = 0; i < n; i++) {
-        float bw = blockWeight[i];
-        float xdif = (tr->dxc + tr->dxx * blockX[i] + tr->dxy * blockY[i] - blockX[i] - blockDx[i]);
-        trderiv.dxc += 2 * xdif * bw;
-        if (ifZoom1)
-            trderiv.dxx += 2 * blockX[i] * xdif * bw;
-        if (ifRot1)
-            trderiv.dxy += 2 * blockY[i] * xdif * bw;
-        float ydif = (tr->dyc + tr->dyx * blockX[i] + tr->dyy * blockY[i] - blockY[i] - blockDy[i]);
-        trderiv.dyc += 2 * ydif * bw;
-        if (ifRot1)
-            trderiv.dyx += 2 * blockX[i] * ydif * bw;
-        if (ifZoom1)
-            trderiv.dyy += 2 * blockY[i] * ydif * bw;
+// Fits tr to the block vectors by weighted least squares and returns how far the vectors were off from the tr passed in (root
+// mean square, in pixels). Without fitZoom or fitRot, or if the variance of the block positions is less than minSpread, it
+// doesn't zoom or rotate.
+static float FitTransform(transform *tr, const float *blockDx, const float *blockDy, const int *blockX, const int *blockY, const float *blockWeight, int nBlkX, int nBlkY, bool fitZoom, bool fitRot, double minSpread, float pixaspect) {
+    double norm = 0, error2 = 0;
+    double x = 0, y = 0, dx = 0, dy = 0; // weighted means of the positions and vectors
+    double xx = 0, yy = 0, xy = 0, xdx = 0, xdy = 0, ydx = 0, ydy = 0; // and of their products
+    for (int i = 0; i < nBlkX * nBlkY; i++) {
+        const double bw = blockWeight[i], bx = blockX[i], by = blockY[i], bdx = blockDx[i], bdy = blockDy[i];
+        const double xdif = tr->dxc + tr->dxx * bx + tr->dxy * by - bx - bdx;
+        const double ydif = tr->dyc + tr->dyx * bx + tr->dyy * by - by - bdy;
         norm += bw;
-        x2 += blockX[i] * blockX[i] * bw;
-        y2 += blockY[i] * blockY[i] * bw;
-        error2 += (xdif * xdif + ydif * ydif) * bw;
+        error2 += bw * (xdif * xdif + ydif * ydif);
+        x += bw * bx;
+        y += bw * by;
+        dx += bw * bdx;
+        dy += bw * bdy;
+        xx += bw * bx * bx;
+        yy += bw * by * by;
+        xy += bw * bx * by;
+        xdx += bw * bx * bdx;
+        xdy += bw * bx * bdy;
+        ydx += bw * by * bdx;
+        ydy += bw * by * bdy;
     }
-    trderiv.dxc /= norm * 2;
-    trderiv.dxx /= x2 * 2 * 1.5f; // with additional safety factors
-    trderiv.dxy /= y2 * 2 * 3;
-    trderiv.dyc /= norm * 2;
-    trderiv.dyx /= x2 * 2 * 3;
-    trderiv.dyy /= y2 * 2 * 1.5f;
+    if (norm <= 0)
+        return 0.0f; // nothing to fit to
 
-    error2 /= norm;
-    *error1 = sqrtf(error2);
+    x /= norm;
+    y /= norm;
+    dx /= norm;
+    dy /= norm;
+    // from here on relative to the means, which leaves the shift out
+    xx = xx / norm - x * x;
+    yy = yy / norm - y * y;
+    xy = xy / norm - x * y;
+    xdx = xdx / norm - x * dx;
+    xdy = xdy / norm - x * dy;
+    ydx = ydx / norm - y * dx;
+    ydy = ydy / norm - y * dy;
 
-    tr->dxc -= safety * trderiv.dxc;
-    if (ifZoom1)
-        tr->dxx -= safety * 0.5f * (trderiv.dxx + trderiv.dyy);
+    // With dxx = dyy = 1 + zoom, dxy = rot and dyx = -pixaspect^2 * rot the vectors should be
+    //   dx = dxc + zoom * x + rot * y
+    //   dy = dyc + zoom * y - pixaspect^2 * rot * x
+    // The error is smallest where its derivatives with respect to zoom and rot are 0:
+    //   a * zoom + b * rot = d
+    //   b * zoom + c * rot = e
+    const double pixaspect2 = static_cast<double>(pixaspect) * pixaspect;
+    const double a = xx + yy;
+    const double b = (1 - pixaspect2) * xy;
+    const double c = yy + pixaspect2 * pixaspect2 * xx;
+    const double d = xdx + ydy;
+    const double e = ydx - pixaspect2 * xdy;
 
-    tr->dxy -= safety * 0.5f * (trderiv.dxy - trderiv.dyx / (pixaspect * pixaspect));
-    tr->dyc -= safety * trderiv.dyc;
-    //    tr->dyx -= safety*trderiv.dyx;
-    //    tr->dyy -= safety*trderiv.dyy;
-    if (ifZoom1)
-        tr->dyy = tr->dxx;
-    //    float pixaspect=1; // was for test and forgot remove?! disabled in v1.2.5
-    tr->dyx = -pixaspect * pixaspect * tr->dxy;
+    const double det = a * c - b * b;
+
+    double zoom = 0, rot = 0;
+    if (a > minSpread && det > 0) {
+        if (fitZoom && fitRot) {
+            zoom = (d * c - e * b) / det;
+            rot = (e * a - d * b) / det;
+        } else if (fitZoom) {
+            zoom = d / a;
+        } else if (fitRot) {
+            rot = e / c;
+        }
+    }
+
+    tr->dxc = static_cast<float>(dx - zoom * x - rot * y);
+    tr->dxx = static_cast<float>(1 + zoom);
+    tr->dxy = static_cast<float>(rot);
+    tr->dyc = static_cast<float>(dy - zoom * y + pixaspect2 * rot * x);
+    tr->dyx = static_cast<float>(-pixaspect2 * rot);
+    tr->dyy = tr->dxx;
+
+    return static_cast<float>(std::sqrt(error2 / norm));
 }
 
 
-static void RejectBadBlocks(const transform *tr, const float *blockDx, const float *blockDy, const int64_t *blockSAD, const int *blockX, const int *blockY, float *blockWeight, int nBlkX, int nBlkY, float wrongDif, float globalDif, int64_t thSCD1, float zeroWeight, const float *blockWeightMask, int ignoredBorder) {
+// Sets the weights of the blocks for the next fit and returns how many of them can be trusted.
+static int RejectBadBlocks(const transform *tr, const float *blockDx, const float *blockDy, const int64_t *blockSAD, const int *blockX, const int *blockY, float *blockWeight, int nBlkX, int nBlkY, float wrongDif, float globalDif, int64_t thSCD1, float zeroWeight, const float *blockWeightMask, int ignoredBorderX, int ignoredBorderY) {
+    int accepted = 0;
     for (int j = 0; j < nBlkY; j++) {
         for (int i = 0; i < nBlkX; i++) {
             int n = j * nBlkX + i;
-            if (i < ignoredBorder || i >= nBlkX - ignoredBorder || j < ignoredBorder || j >= nBlkY - ignoredBorder) {
+            if (i < ignoredBorderX || i >= nBlkX - ignoredBorderX || j < ignoredBorderY || j >= nBlkY - ignoredBorderY) {
                 blockWeight[n] = 0; // disable  blocks near frame borders
             } else if (blockSAD[n] > thSCD1) {
                 blockWeight[n] = 0; // disable bad block with big SAD
@@ -148,25 +174,63 @@ static void RejectBadBlocks(const transform *tr, const float *blockDx, const flo
                 blockWeight[n] = 0; // disable blocks very different from global
             } else if (fabsf(tr->dyc + tr->dyx * blockX[n] + tr->dyy * blockY[n] - blockY[n] - blockDy[n]) > globalDif) {
                 blockWeight[n] = 0; // disable blocks very different from global
-            } else if (blockDx[n] == 0.0f && blockDy[n] == 0.0f) {
-                blockWeight[n] = zeroWeight * blockWeightMask[n];
             } else {
-                blockWeight[n] = blockWeightMask[n]; // good block
+                const bool zeroVector = blockDx[n] == 0.0f && blockDy[n] == 0.0f;
+                blockWeight[n] = zeroVector ? zeroWeight * blockWeightMask[n] : blockWeightMask[n]; // good block
+                accepted += blockWeightMask[n] > 0.0f;
             }
         }
     }
+    return accepted;
+}
+
+
+// How much of the picture stands still, from 0 to 1: the share of the blocks that have a zero vector even though they would show it
+// if the camera moved. Uniform areas and edges along the movement don't show it, so they are left out. frame is the one the vectors
+// come from, which has the picture they were searched for.
+static float StillShare(const MotionBlockPyramid &vectors, const VSFrame *frame, SADFunction SAD, const std::vector<float> &blockWeight, const VSAPI *vsapi) noexcept {
+    const VSVideoFormat &format = *vsapi->getVideoFrameFormat(frame);
+    if (!SAD || vsapi->getFrameWidth(frame, 0) != vectors.nRealWidth || vsapi->getFrameHeight(frame, 0) != vectors.nRealHeight || format.bitsPerSample != vectors.bitsPerSample)
+        return 0.0f; // can't tell, somebody replaced the picture
+
+    const uint8_t *srcp = vsapi->getReadPtr(frame, 0);
+    const ptrdiff_t pitch = vsapi->getStride(frame, 0);
+    // an eighth of a level per pixel on the 8-bit scale (float SAD uses the 16-bit scale)
+    const int64_t minSAD = static_cast<int64_t>(vectors.nBlkSizeX) * vectors.nBlkSizeY * ((1 << std::min(16, vectors.bitsPerSample)) - 1) / 255 / 8;
+
+    float moving = 0, still = 0;
+    for (int j = 0; j < vectors.nBlkY; j++) {
+        for (int i = 0; i < vectors.nBlkX; i++) {
+            const BlockData block = vectors.GetBlock(i, j);
+            const float weight = blockWeight[j * vectors.nBlkX + i];
+            if (block.vector.x != 0 || block.vector.y != 0) {
+                moving += weight;
+            } else if (weight > 0 && block.x + vectors.nBlkSizeX < vectors.nRealWidth && block.y + vectors.nBlkSizeY < vectors.nRealHeight) {
+                // it has to look different when it's moved by a pixel, both horizontally and vertically
+                const uint8_t *blockp = srcp + block.y * pitch + block.x * format.bytesPerSample;
+                if (SAD(blockp, pitch, blockp + format.bytesPerSample, pitch) > minSAD && SAD(blockp, pitch, blockp + pitch, pitch) > minSAD)
+                    still += weight;
+            }
+        }
+    }
+    return still > 0 ? still / (still + moving) : 0.0f;
 }
 
 
 static const VSFrame *VS_CC depanAnalyseGetFrame(int n, int activationReason, void *instanceData, [[maybe_unused]] void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) noexcept {
     DepanAnalyseData *d = reinterpret_cast<DepanAnalyseData *>(instanceData);
 
+    const bool backward = d->deltaFrame > 0;
+    const int nframemv = backward ? std::max(0, n - 1) : n; // the frame whose blocks are used, the previous one if backward
+
     if (activationReason == arInitial) {
-        vsapi->requestFrameFilter((d->deltaFrame > 0) ? std::max(0, n - 1) : n, d->vectors, frameCtx);
+        vsapi->requestFrameFilter(nframemv, d->vectors, frameCtx);
         vsapi->requestFrameFilter(n, d->clip, frameCtx);
+        if (d->fields && n > 0)
+            vsapi->requestFrameFilter(n - 1, d->clip, frameCtx); // for its field parity
 
         if (d->mask)
-            vsapi->requestFrameFilter(n, d->mask, frameCtx);
+            vsapi->requestFrameFilter(nframemv, d->mask, frameCtx);
     } else if (activationReason == arAllFramesReady) {
         const VSFrame *src = vsapi->getFrameFilter(n, d->clip, frameCtx);
         VSFrame *dst = vsapi->copyFrame(src, core);
@@ -182,13 +246,10 @@ static const VSFrame *VS_CC depanAnalyseGetFrame(int n, int activationReason, vo
             const uint8_t *maskp = nullptr;
             ptrdiff_t mask_pitch = 0;
             if (d->mask) {
-                mask = vsapi->getFrameFilter(n, d->mask, frameCtx);
+                mask = vsapi->getFrameFilter(nframemv, d->mask, frameCtx);
                 maskp = vsapi->getReadPtr(mask, 0);
                 mask_pitch = vsapi->getStride(mask, 0);
             }
-
-            const bool backward = d->deltaFrame > 0;
-            int nframemv = backward ? std::max(0, n - 1) : n; // set prev frame number as data frame if backward
 
             const VSFrame *mvn = vsapi->getFrameFilter(nframemv, d->vectors, frameCtx);
             MotionBlockPyramid vectors(mvn, 1, d->prefix, vsapi, d->geometry);
@@ -203,13 +264,22 @@ static const VSFrame *VS_CC depanAnalyseGetFrame(int n, int activationReason, vo
             std::vector<float> blockWeight(num_blocks);
             std::vector<float> blockWeightMask(num_blocks);
 
+            // how many lines further down a still picture is in this field than in the previous one
+            float fieldShift = 0.0f;
+            if (d->fields && n > 0) {
+                std::unique_ptr<const VSFrame, decltype(vsapi->freeFrame)> prev(vsapi->getFrameFilter(n - 1, d->clip, frameCtx), vsapi->freeFrame);
+                fieldShift = FieldShift(dst, n, prev.get(), n - 1, d->tff_exists, d->tff, vsapi); // dst is a copy of the source frame, so it carries the same _Field
+            }
+
             transform tr;
 
             float errorcur = d->error * 2;
+            int accepted = 0; // blocks the result is based on
             int iter = 0; // start iteration
 
 
-            if (vectors.IsUsable(d->thscd1, d->thscd2)) {
+            // frame 0 has no motion from a previous frame, but backward vectors would give it frame 1's
+            if (n > 0 && vectors.IsUsable(d->thscd1, d->thscd2)) {
                 const float dPel = 1.0f / vectors.nPel; // subpixel precision value
 
                 for (int j = 0; j < vectors.nBlkY; j++) {
@@ -221,43 +291,48 @@ static const VSFrame *VS_CC depanAnalyseGetFrame(int n, int activationReason, vo
                         blockSAD[nb] = fbd.vector.sad;
                         blockX[nb] = fbd.x + vectors.nBlkSizeX / 2;
                         blockY[nb] = fbd.y + vectors.nBlkSizeY / 2;
-                        if (d->mask && blockX[nb] < d->vi->width && blockY[nb] < d->vi->height)
+                        if (!d->mask)
+                            blockWeightMask[nb] = 1.0f;
+                        else if (blockX[nb] < d->vi->width && blockY[nb] < d->vi->height)
                             blockWeightMask[nb] = MaskWeight(maskp, mask_pitch, blockX[nb], blockY[nb], d->maskFormat);
                         else
-                            blockWeightMask[nb] = 1.0f;
+                            blockWeightMask[nb] = 0.0f; // mostly outside the frame, where there's no mask
                         blockWeight[nb] = blockWeightMask[nb];
                     }
                 }
 
-                // begin with translation only
-                float safety = 0.3f; // begin with small safety factor
-                bool ifRot0 = false;
-                bool ifZoom0 = false;
-                float globalDif0 = 1000.0f;
-                int ignoredBorder = mask ? 0 : 4;
+                // without a mask the 4 outermost blocks on each side are ignored, less on small grids so at least half remain
+                int ignoredBorderX = mask ? 0 : std::min(4, vectors.nBlkX / 4);
+                int ignoredBorderY = mask ? 0 : std::min(4, vectors.nBlkY / 4);
 
+                auto reject = [&](float globalDif, float zeroWeight) {
+                    return RejectBadBlocks(&tr, blockDx.data(), blockDy.data(), blockSAD.data(), blockX.data(), blockY.data(), blockWeight.data(), vectors.nBlkX, vectors.nBlkY, d->wrong, globalDif, d->thscd1, zeroWeight, blockWeightMask.data(), ignoredBorderX, ignoredBorderY);
+                };
 
-                for (; iter < 5; iter++) {
-                    TrasformUpdate(&tr, blockDx.data(), blockDy.data(), blockX.data(), blockY.data(), blockWeight.data(), vectors.nBlkX, vectors.nBlkY, safety, ifZoom0, ifRot0, &errorcur, d->pixaspect / nFields);
-                    RejectBadBlocks(&tr, blockDx.data(), blockDy.data(), blockSAD.data(), blockX.data(), blockY.data(), blockWeight.data(), vectors.nBlkX, vectors.nBlkY, d->wrong, globalDif0, d->thscd1, d->zerow, blockWeightMask.data(), ignoredBorder);
-                }
+                // leave out the blocks that can't be trusted whatever the global motion is
+                reject(1000.0f, 1.0f);
 
+                // Zero vectors count less, as uniform areas and overlays have them even if the camera moves. But if most of the picture
+                // stands still it's more likely that only objects move, and those must not be mistaken for the camera. The weight
+                // changes gradually, or the result would jump from frame to frame when the share is close to a limit. (Between
+                // fields of opposite parity zero vectors aren't those of a still picture.)
+                const float still = fieldShift == 0.0f ? StillShare(vectors, mvn, d->SAD, blockWeight, vsapi) : 0.0f;
+                const float zerow = d->zerow + (1 - d->zerow) * std::clamp((still - 0.5f) / 0.3f, 0.0f, 1.0f);
+                accepted = reject(1000.0f, zerow);
+
+                // Zoom and rotation are only fitted to blocks that are spread over at least about an eighth of the picture's
+                // size. The noise in vectors closer together adds more motion far away from them than leaving both out.
+                const double minSpread = (static_cast<double>(d->vi->width) * d->vi->width + static_cast<double>(d->vi->height) * d->vi->height) / 12 / 64;
 
                 const float errordif = 0.01f;   // error difference to terminate iterations
 
+                // fit the global motion to the others and leave out those that differ from it, until that makes no difference
                 for (; iter < 100; iter++) {
-                    if (iter < 8)
-                        safety = 0.3f; // use for safety
-                    else if (iter < 10)
-                        safety = 0.6f;
-                    else
-                        safety = 1.0f;
                     float errorprev = errorcur;
-                    TrasformUpdate(&tr, blockDx.data(), blockDy.data(), blockX.data(), blockY.data(), blockWeight.data(), vectors.nBlkX, vectors.nBlkY, safety, d->zoom, d->rot, &errorcur, d->pixaspect / nFields);
-                    if (((errorprev - errorcur) < errordif * 0.5f && iter > 9) || errorcur < errordif)
+                    errorcur = FitTransform(&tr, blockDx.data(), blockDy.data(), blockX.data(), blockY.data(), blockWeight.data(), vectors.nBlkX, vectors.nBlkY, d->zoom, d->rot, minSpread, d->pixaspect / nFields);
+                    if (((errorprev - errorcur) < errordif * 0.5f && iter > 1) || errorcur < errordif)
                         break; // check convergence, accuracy increased in v1.2.5
-                    float globalDif = errorcur * 2;
-                    RejectBadBlocks(&tr, blockDx.data(), blockDy.data(), blockSAD.data(), blockX.data(), blockY.data(), blockWeight.data(), vectors.nBlkX, vectors.nBlkY, d->wrong, globalDif, d->thscd1, d->zerow, blockWeightMask.data(), ignoredBorder);
+                    accepted = reject(errorcur * 2, zerow);
                 }
             }
 
@@ -273,27 +348,18 @@ static const VSFrame *VS_CC depanAnalyseGetFrame(int n, int activationReason, vo
             MotionData m;
             m.badMotion = true; // bad until a valid transform is computed below
 
-            if (errorcur < d->error) { // if not bad result
+            // if not bad result (with every block rejected errorcur is 0 and tells nothing, and nothing real turns by 90 degrees)
+            if (accepted > 0 && errorcur < d->error && tr.dxx > 0) {
                 m.badMotion = false;
                 // convert transform data to ordinary motion format
-                if (backward) {
+                if (backward) { // tr leads from frame n - 1 to n
                     transform trinv;
                     inversetransform(&tr, &trinv);
-                    transform2motion(&trinv, 0, xcenter, ycenter, d->pixaspect / nFields, &m.dx, &m.dy, &m.rot, &m.zoom);
-                } else
-                    transform2motion(&tr, 1, xcenter, ycenter, d->pixaspect / nFields, &m.dx, &m.dy, &m.rot, &m.zoom);
-
-                // fieldbased correction
-                if (d->fields) {
-                    // dst is a copy of the source frame, so it carries the same _Field
-                    bool top_field = GetTopField(dst, n, d->tff_exists, d->tff, true, vsapi);
-
-                    float yadd = top_field ? 0.5f : -0.5f;
-
-                    // scale dy for fieldbased frame by factor 2 (for compatibility)
-                    yadd = yadd * 2;
-                    m.dy += yadd;
+                    tr = trinv;
                 }
+                transform2motion(&tr, 1, xcenter, ycenter, d->pixaspect / nFields, &m.dx, &m.dy, &m.rot, &m.zoom);
+
+                m.dy += fieldShift / (d->pixaspect / nFields); // fieldbased correction (the shift is in lines, dy isn't)
             }
 
             if (d->info) {
@@ -387,8 +453,6 @@ static void VS_CC depanAnalyseCreate(const VSMap *in, VSMap *out, [[maybe_unused
 
         MotionBlockPyramid vectors(d->vectors, d->prefix, vsapi);
 
-        // FIXME, check vector clip compatibility
-
         CheckClipLength(d->vectors, "vectors", d->vi->numFrames, "clip", vsapi);
 
         d->mask = vsapi->mapGetNode(in, "mask", 0, &err);
@@ -412,9 +476,13 @@ static void VS_CC depanAnalyseCreate(const VSMap *in, VSMap *out, [[maybe_unused
 
         vectors.ScaleThSCD(d->thscd1, d->thscd2, vectors.bitsPerSample);
         d->geometry = vectors.Geometry();
+        d->SAD = selectSADFunctionAnySource(vectors.nBlkSizeX, vectors.nBlkSizeY, SelectOnBitsPerSample(vectors.bitsPerSample, 8, 16, 32));
 
         if (abs(vectors.nDeltaFrame) != 1)
             throw std::runtime_error("vectors clip must be created with delta=1 or -1");
+
+        if (vectors.nRealWidth != d->vi->width || vectors.nRealHeight != d->vi->height)
+            throw std::runtime_error("vectors must come from a clip with the same dimensions as clip");
 
         d->deltaFrame = vectors.nDeltaFrame;
 
@@ -424,12 +492,12 @@ static void VS_CC depanAnalyseCreate(const VSMap *in, VSMap *out, [[maybe_unused
     }
 
     VSFilterDependency deps[3] = {
-        {d->clip, rpStrictSpatial},
+        {d->clip, d->fields ? rpGeneral : rpStrictSpatial},
         {d->vectors, rpGeneral},
     };
     int numDeps = 2;
     if (d->mask)
-        deps[numDeps++] = { d->mask, rpStrictSpatial }; // optional: only a real node may be a dependency
+        deps[numDeps++] = { d->mask, (d->deltaFrame > 0) ? rpGeneral : rpStrictSpatial }; // optional: only a real node may be a dependency
 
     bool info = d->info;
 
@@ -463,7 +531,8 @@ void depanAnalyseRegister(VSPlugin *plugin, const VSPLUGINAPI *vspapi) {
                  "thscd1:int:opt;"
                  "thscd2:float:opt;"
                  "fields:int:opt;"
-                 "tff:int:opt;",
+                 "tff:int:opt;"
+                 "prefix:data:opt;",
                  "clip:vnode;",
                  depanAnalyseCreate, nullptr, plugin);
 }

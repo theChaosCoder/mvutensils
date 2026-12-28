@@ -53,6 +53,10 @@ void inversetransform(const transform *ta, transform *tinv) noexcept;
 void motion2transform(float dx1, float dy1, float rot, float zoom1, float pixaspect, float xcenter, float ycenter, bool forward, float fractoffset, transform *tr);
 void sumtransform(const transform *ta, const transform *tb, transform *tba);
 
+// How many lines further down a still picture is in field n than in field nother: half a line between fields of opposite
+// parity, nothing between those of the same. Throws if the parity isn't known.
+float FieldShift(const VSFrame *field, int n, const VSFrame *other, int nother, bool tff_exists, bool tff, const VSAPI *vsapi);
+
 bool mapGetMotion(MotionData &m, const VSMap *props, const VSAPI *vsapi);
 void mapSetMotion(VSMap *props, const MotionData &m, const VSAPI *vsapi);
 

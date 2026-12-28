@@ -172,6 +172,28 @@ Changes
 
     * Float support, DepanAnalyse also accepts 16 bit and float masks
 
+    * DepanStabilise smooths over as long a time as cutoff and damping need, and a single jump in the motion no longer stops it from working for seconds
+
+    * DepanStabilise's addzoom hides all borders including the corners, changes more evenly and also works with method=1. zoommax now limits it on top of initzoom, and 0 means no zoom instead of no stabilisation
+
+    * DepanStabilise adds up the motion of the frames instead of chaining transforms, which leaves much less shake when the motion includes rotation or zoom. initzoom and addzoom no longer weaken the correction
+
+    * DepanStabilise no longer holds the picture back after a cut into a shot where the camera already moves. Negative dxmax, dymax, rotmax and zoommax make it start over at that frame like in the original DePan, before they left out single frames
+
+    * DepanAnalyse no longer mistakes moving objects for camera motion if most of the picture stands still, and only measures the shift if a mask leaves just a small part of the picture
+
+    * DepanAnalyse finds the best fit for the vectors directly, which is faster and much more accurate. Small rotations used to come out up to 45% too small
+
+    * DepanAnalyse gives correct motion with few large blocks, and with delta=1 vectors when the camera zooms or rotates while it moves. Frames without a single usable block count as scene changes
+
+    * DepanCompensate takes the frame properties from the output frame, not the one that is moved to it. With fields=True the chroma of 420 clips is no longer a quarter line off and even offsets no longer shift the picture
+
+    * fields=True also works with clips that only have fields of one parity. DepanStabilise has a tff argument like the other filters, it's only needed for prev and next if there's no _Field property
+
+    * Bilinear and bicubic interpolation (subpixel=1 and 2) no longer leave the first column and line black when less than a pixel is missing there, nor the last column with subpixel=1. Integer output is rounded, before it was half a level too dark with subpixel=1, and with subpixel=2 when there is zoom or rotation
+
     * Bicubic interpolation (subpixel=2) of frames that are only shifted no longer changes the brightness by up to 0.2% depending on the shift, which was visible at high bit depths
+
+    * blur also works when there is rotation, and mirrored lines no longer wobble by up to 2 lines with subpixel=1 and 2
 
     * DepanCompensate chains the motion of several frames (offsets above 1) in the right order again like the original DePan, the mvtools port reversed it, which misplaced frames by up to a pixel or more when the camera rotates or zooms

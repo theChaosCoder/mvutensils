@@ -127,13 +127,13 @@ static void mult_conj_data2d(const fftwf_complex * MVU_RESTRICT fftnext, const f
 }
 
 
-static void get_motion_vector(const float * MVU_RESTRICT correl, int winx, int winy, float trust_limit, int dxmax, int dymax, float stab, bool fieldbased, bool top_field, float pixaspect, MotionData &md, float *trust) {
+static void get_motion_vector(const float * MVU_RESTRICT correl, int winx, int winy, float trust_limit, int dxmax, int dymax, float stab, bool fieldbased, float fieldShift, float pixaspect, MotionData &md, float *trust) {
     int winxpadded = (winx / 2 + 1) * 2;
 
     // find global max on real part of correlation surface
     // new version: search only at 4 corners with ranges dxmax, dymax
     float correlmax = correl[0];
-    float correlmean = 0.0f;
+    double correlmean = 0.0; // adds up too many values for a float
     int count = 0;
     int imax = 0, jmax = 0;
     const float *correlp = correl;
@@ -190,7 +190,7 @@ static void get_motion_vector(const float * MVU_RESTRICT correl, int winx, int w
     correlmax = correlmax / (winx * winy);   // normalize value
     correlmean = correlmean / (winx * winy); // normalize value
 
-    *trust = (correlmax - correlmean) * 100.0f / (correlmax + 0.1f); // +0.1 for safe divide
+    *trust = (correlmax - static_cast<float>(correlmean)) * 100.0f / (correlmax + 0.1f); // +0.1 for safe divide
 
 
     // get correct shift values on periodic surface (adjusted borders)
@@ -203,7 +203,7 @@ static void get_motion_vector(const float * MVU_RESTRICT correl, int winx, int w
 
     // reject if relative diffference correlmax from correlmean is small
     // probably due to scene change
-    if (*trust < trust_limit) {
+    if (!(*trust >= trust_limit)) { // also true for NaN, from NaN or infinite pixels
         md.badMotion = true; // scene change / unreliable
     } else {
         // normal, no scene change
@@ -250,10 +250,7 @@ static void get_motion_vector(const float * MVU_RESTRICT correl, int winx, int w
             yadd = 0.0f;
 
         if (fieldbased) { // correct line shift for fields
-            if (top_field)
-                yadd += 0.5f;
-            else
-                yadd += -0.5f;
+            yadd += fieldShift;
             // scale dy for fieldbased frame by factor 2
             yadd = yadd * 2.0f;
             dy = dy * 2;
@@ -297,8 +294,8 @@ static void showcorrelation(const float * MVU_RESTRICT correl, int winx, int win
         correlp += winxpadded;
     }
 
-    // normalize
-    float norm = (float)pixel_max / (correlmax - correlmin);
+    // normalize, a flat surface is shown as black
+    float norm = correlmax > correlmin ? (float)pixel_max / (correlmax - correlmin) : 0.0f;
 
     dstp += wintop * dst_pitch; // go to first line of window
 
@@ -387,9 +384,9 @@ static const VSFrame *VS_CC depanEstimateStage2GetFrame(int n, int activationRea
             const VSMap *cur_props = vsapi->getFramePropertiesRO(cur);
             int err;
 
-            bool top_field = false;
+            float fieldShift = 0.0f;
             if (d->fields)
-                top_field = GetTopField(cur, n, d->tff_exists, d->tff, true, vsapi);
+                fieldShift = FieldShift(cur, n, prev, n - 1, d->tff_exists, d->tff, vsapi);
 
             if (d->fftsize != (size_t)vsapi->mapGetDataSize(prev_props, prop_DepanEstimateFFT, 0, &err) ||
                 d->fftsize != (size_t)vsapi->mapGetDataSize(cur_props, prop_DepanEstimateFFT, 0, &err))
@@ -417,7 +414,7 @@ static const VSFrame *VS_CC depanEstimateStage2GetFrame(int n, int activationRea
             // now correl is is true correlation surface
             // find global motion vector as maximum on correlation sufrace
             // save vector to motion table
-            get_motion_vector((float *)correl, d->winx, d->winy, d->trust_limit, d->dxmax, d->dymax, d->stab, d->fields, top_field, d->pixaspect, md1, &trust1);
+            get_motion_vector((float *)correl, d->winx, d->winy, d->trust_limit, d->dxmax, d->dymax, d->stab, d->fields, fieldShift, d->pixaspect, md1, &trust1);
 
 
             int winleft = d->wleft;
@@ -462,14 +459,19 @@ static const VSFrame *VS_CC depanEstimateStage2GetFrame(int n, int activationRea
                 // now correl is is true correlation surface
                 // find global motion vector as maximum on correlation sufrace
                 // save vector to motion table
-                get_motion_vector((float *)correl2, d->winx, d->winy, d->trust_limit, d->dxmax, d->dymax, d->stab, d->fields, top_field, d->pixaspect, md2, &trust2);
+                get_motion_vector((float *)correl2, d->winx, d->winy, d->trust_limit, d->dxmax, d->dymax, d->stab, d->fields, fieldShift, d->pixaspect, md2, &trust2);
 
                 // now we have 2 motion data sets for left and right windows
                 // estimate zoom factor
                 float zoom = 1.0f + (md2.dx - md1.dx) / (winleft2 - winleft);
                 if (!md1.badMotion && !md2.badMotion && (fabsf(zoom - 1.0f) < (d->zoommax - 1.0f))) { // if motion data and zoom good
-                    result.dx = (md1.dx + md2.dx) / 2.0f;
-                    result.dy = (md1.dy + md2.dy) / 2.0f;
+                    // the shift is measured at the common centre of the windows, but the zoom is around the centre of the
+                    // frame, so where these differ the zoom moves the windows too
+                    const float xwindow = (winleft + winleft2 + d->winx - d->vi->width) / 2.0f;
+                    const float ywindow = d->wtop + (d->winy - d->vi->height) / 2.0f; // in lines
+                    const int nfields = d->fields ? 2 : 1;
+                    result.dx = (md1.dx + md2.dx) / 2.0f - (zoom - 1.0f) * xwindow;
+                    result.dy = (md1.dy + md2.dy) / 2.0f - (zoom - 1.0f) * ywindow * nfields / d->pixaspect;
                     result.zoom = zoom;
                     trust = std::min(trust1, trust2);
                 } else { // bad zoom,
@@ -668,11 +670,17 @@ static void VS_CC depanEstimateCreate(const VSMap *in, VSMap *out, [[maybe_unuse
 
 
     try {
-        if (data1->trust_limit < 0.0f || data1->trust_limit > 100.0f)
+        if (!(data1->trust_limit >= 0.0f && data1->trust_limit <= 100.0f)) // also false for NaN
             throw std::runtime_error("trust must be between 0.0 and 100.0 (inclusive)");
 
-        if (data1->pixaspect <= 0.0f)
-            throw std::runtime_error("pixaspect must be positive");
+        if (!std::isfinite(data1->zoommax) || data1->zoommax < 1.0f)
+            throw std::runtime_error("zoommax must be a finite value and at least 1.0 (no zoom)");
+
+        if (!std::isfinite(data1->stab) || data1->stab < 0.0f)
+            throw std::runtime_error("stab must be a finite non-negative value");
+
+        if (!std::isfinite(data1->pixaspect) || data1->pixaspect <= 0.0f)
+            throw std::runtime_error("pixaspect must be a finite value greater than 0");
 
         data1->clip = vsapi->mapGetNode(in, "clip", 0, nullptr);
         data1->vi = vsapi->getVideoInfo(data1->clip);
@@ -739,6 +747,8 @@ static void VS_CC depanEstimateCreate(const VSMap *in, VSMap *out, [[maybe_unuse
         // check and set fft window y size
         if (data1->winy > data1->vi->height - data1->wtop)
             throw std::runtime_error("winy must not be greater than height-wtop");
+        if (data1->winy < 0)
+            throw std::runtime_error("winy must not be negative");
         if (data1->winy == 0) {
             data1->winy = data1->vi->height - data1->wtop; // start value
             // find max fft window size (power of 2)
