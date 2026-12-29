@@ -22,7 +22,9 @@
 #include <memory>
 #include <cmath>
 #include <limits>
+#include <algorithm>
 #include <array>
+#include <iterator>
 #include <utility>
 
 #include <VapourSynth4.h>
@@ -114,16 +116,16 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
             vsapi->requestFrameFilter(n, d->vectors[r + 1], frameCtx);
 
             // Backward
-            int offB = d->vectorGeometry[r].deltaFrame;
-            if (n + offB < d->vi->numFrames && n + offB >= 0)
-                vsapi->requestFrameFilter(n + offB, d->super, frameCtx);
+            const int refB = ReferenceFrame(n, d->vectorGeometry[r].deltaFrame, d->vi->numFrames);
+            if (refB >= 0)
+                vsapi->requestFrameFilter(refB, d->super, frameCtx);
 
             vsapi->requestFrameFilter(n, d->centerSuper ? d->centerSuper : d->super, frameCtx);
 
             // Forward
-            int offF = d->vectorGeometry[r + 1].deltaFrame;
-            if (n + offF >= 0 && n + offF < d->vi->numFrames)
-                vsapi->requestFrameFilter(n + offF, d->super, frameCtx);
+            const int refF = ReferenceFrame(n, d->vectorGeometry[r + 1].deltaFrame, d->vi->numFrames);
+            if (refF >= 0)
+                vsapi->requestFrameFilter(refF, d->super, frameCtx);
         }
 
         vsapi->requestFrameFilter(n, d->node, frameCtx);
@@ -162,9 +164,9 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
                 isUsable[r] = fgops[r]->IsUsable(d->nSCD1, d->nSCD2);
 
                 if (isUsable[r]) {
-                    int offset = d->vectorGeometry[r].deltaFrame;
-                    if (n + offset >= 0 && n + offset < d->vi->numFrames)
-                        pRefGOF[r].emplace(vsapi->getFrameFilter(n + offset, d->super, frameCtx), 1, d->prefix, vsapi, d->superGeometry);
+                    const int ref = ReferenceFrame(n, d->vectorGeometry[r].deltaFrame, d->vi->numFrames);
+                    if (ref >= 0)
+                        pRefGOF[r].emplace(vsapi->getFrameFilter(ref, d->super, frameCtx), 1, d->prefix, vsapi, d->superGeometry);
                     else
                         isUsable[r] = false; // reference out of range was never requested at arInitial; treat as unusable
                 }
@@ -180,6 +182,8 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
             const auto &srcLevel = pSrcFrame.GetLevel(0);
 
             for (int i = 0; i < d->vi->format.numPlanes; i++) {
+                if (!d->process[i]) // asking for write access would copy the plane, which is shared with the source
+                    continue;
                 pDst[i] = vsapi->getWritePtr(dst, i);
                 nDstPitches[i] = vsapi->getStride(dst, i);
                 pSrc[i] = srcLevel.planes[i].GetPointer<PixelType>(0, 0);
@@ -303,8 +307,6 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
                     memset(DstTemp, 0, dstTempPitch * nBlkSizeY[plane]);
 
                     for (int by = 0; by < nBlkY; by++) {
-                        int wby = (by == 0) ? 0 : (by == nBlkY - 1) ? 6 : 3;
-                        int wbx = 0;
                         int xx = 0;
 
                         // For subsequent rows only clear the new (non-overlap) region;
@@ -313,9 +315,7 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
                             memset(DstTemp + nOverlapY[plane] * dstTempPitch, 0, dstTempPitch * stepY);
 
                         for (int bx = 0; bx < nBlkX; bx++) {
-                            // select window
-                            wbx = bx == nBlkX - 1 ? 2 : wbx;
-                            const int16_t *winOver = OverWins[plane]->GetWindow(wby + wbx);
+                            const int16_t *winOver = OverWins[plane]->GetWindow(bx, by, nBlkX, nBlkY);
 
                             const uint8_t *pointers[radius * 2];
                             for (int r = 0; r < radius * 2; r++)
@@ -329,7 +329,6 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
                             d->OVERS[plane](DstTemp + xx * accRatio, dstTempPitch, tmpBlock, tmpBlockPitch, winOver, nBlkSizeX[plane]);
 
                             xx += (nBlkSizeX[plane] - nOverlapX[plane]) * bytesPerSample;
-                            wbx = 1;
                         }
 
                         // Last block row outputs all nBlkSizeY rows; others output only stepY
@@ -504,30 +503,25 @@ static void VS_CC degrainCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
     try {
         getProcessPlanesArg(in, d->process, vsapi);
 
-        // Optional per-reference weights, given in temporal order
-        // [bw_radius, ..., bw_1, centre, fw_1, ..., fw_radius] and reordered into
-        // userWeights to match the [centre, bw_1, fw_1, bw_2, fw_2, ...] layout
-        // normaliseWeights expects. Absent means all weights are 1 (unweighted).
+        // Optional weights of all frames in temporal order, from the earliest reference over the centre to the latest.
+        // Absent means all weights are 1 (unweighted).
+        int weights[radius * 2 + 1];
+        std::fill(std::begin(weights), std::end(weights), 1);
         int weightCount = vsapi->mapNumElements(in, "weights");
-        if (weightCount == -1) {
-            for (int r = 0; r <= radius * 2; r++)
-                d->userWeights[r] = 1;
-        } else if (weightCount != radius * 2 + 1) {
-            throw std::runtime_error("weights, if given, must have exactly " + std::to_string(radius * 2 + 1) + " elements");
-        } else {
-            d->userWeights[0] = vsapi->mapGetIntSaturated(in, "weights", radius, nullptr);
-            for (int r = 0; r < radius; r++) {
-                d->userWeights[r * 2 + 1] = vsapi->mapGetIntSaturated(in, "weights", radius - (r + 1), nullptr);
-                d->userWeights[r * 2 + 2] = vsapi->mapGetIntSaturated(in, "weights", radius + (r + 1), nullptr);
-            }
+        if (weightCount != -1) {
+            if (weightCount != radius * 2 + 1)
+                throw std::runtime_error("weights, if given, must have exactly " + std::to_string(radius * 2 + 1) + " elements");
             // Largest weight that keeps normaliseWeights' int WSum accumulation
             // (256 * weight summed over 2*radius+1 terms, plus 1) within INT_MAX.
             // Only the ratios matter, so this ceiling is far beyond any real use.
             constexpr int maxWeight = (std::numeric_limits<int>::max() - 1) / (256 * (radius * 2 + 1));
-            for (int r = 0; r <= radius * 2; r++)
-                if (d->userWeights[r] < 0 || d->userWeights[r] > maxWeight)
+            for (int i = 0; i <= radius * 2; i++) {
+                weights[i] = vsapi->mapGetIntSaturated(in, "weights", i, nullptr);
+                if (weights[i] < 0 || weights[i] > maxWeight)
                     throw std::runtime_error("weights must be between 0 and " + std::to_string(maxWeight));
+            }
         }
+        d->userWeights[0] = weights[radius];
 
         d->node = vsapi->mapGetNode(in, "clip", 0, nullptr);
         d->vi = vsapi->getVideoInfo(d->node);
@@ -552,6 +546,10 @@ static void VS_CC degrainCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
                 throw std::runtime_error("The motion vectors passed are not compatible with the super clip");
 
             d->vectorGeometry[r] = vectors[r]->Geometry();
+
+            // Vectors with a positive delta refer to later frames, whose weights come after the centre's
+            const int distance = r / 2 + 1;
+            d->userWeights[r + 1] = weights[vectors[r]->nDeltaFrame > 0 ? radius + distance : radius - distance];
 
             if (r % 2 == 1) {
                 if (vectors[r]->nDeltaFrame != -vectors[r - 1]->nDeltaFrame)
@@ -614,7 +612,7 @@ static void VS_CC degrainCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
             d->needsLimit[i] = std::isfinite(d->fLimit[i]);
 
             if (d->needsLimit[i]) {
-                if (d->fLimit[i] <= 0.0f)
+                if (d->fLimit[i] < 0.0f)
                     throw std::runtime_error("limit must be non-negative");
                 if (d->vi->format.sampleType == stInteger) {
                     int pixelMax = (1 << d->vi->format.bitsPerSample) - 1;
@@ -666,7 +664,7 @@ static void VS_CC degrainCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
     }
 }
 
-static void VS_CC degrainNCreate(const VSMap *in, VSMap *out, [[maybe_unused]] void *userData, VSCore *core, const VSAPI *vsapi) noexcept {
+static void VS_CC degrainNCreate(const VSMap *in, VSMap *out, void *userData, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) noexcept {
     int numElems = vsapi->mapNumElements(in, "vectors");
     if (numElems % 2 != 0) {
         vsapi->mapSetError(out, "Degrain: number of vectors must be even");
@@ -681,7 +679,7 @@ static void VS_CC degrainNCreate(const VSMap *in, VSMap *out, [[maybe_unused]] v
     }
 
     std::string functionName = "Degrain" + std::to_string(numElems);
-    VSPlugin *thisPlugin = vsapi->getPluginByID("com.vapoursynth.mvutensils", core);
+    VSPlugin *thisPlugin = static_cast<VSPlugin *>(userData); // looking it up by id fails when it was loaded with another one
 
     VSMap *ret = vsapi->invoke(thisPlugin, functionName.c_str(), in);
     if (vsapi->mapGetError(ret)) {
@@ -720,5 +718,5 @@ void degrainsRegister(VSPlugin *plugin, const VSPLUGINAPI *vspapi) noexcept {
     vspapi->registerFunction("Degrain",
                  degrain_args,
                  "clip:vnode;",
-                 degrainNCreate, nullptr, plugin);
+                 degrainNCreate, plugin, plugin);
 }

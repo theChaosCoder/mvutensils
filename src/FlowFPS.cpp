@@ -18,6 +18,7 @@
 // http://www.gnu.org/copyleft/gpl.html .
 
 #include <cmath>
+#include <limits>
 
 #include <VapourSynth4.h>
 #include <VSHelper4.h>
@@ -89,7 +90,8 @@ static const VSFrame *VS_CC flowfpsGetFrame(int n, int activationReason, void *i
         int off = -d->deltaFrame;
 
         int nleft = (int)(n * d->fa / d->fb);
-        int nright = nleft + off;
+        int nright = ReferenceFrame(nleft, off, d->oldvi->numFrames); // -1 past the end, where the last frame is used
+        int nrightclip = nright >= 0 ? nright : d->oldvi->numFrames - 1;
 
         int time256 = (int)(((double)n * d->fa / d->fb - nleft) * 256 + 0.5);
         if (off > 1)
@@ -99,11 +101,11 @@ static const VSFrame *VS_CC flowfpsGetFrame(int n, int activationReason, void *i
             vsapi->requestFrameFilter(std::min(nleft, d->oldvi->numFrames - 1), d->node, frameCtx);
             return nullptr;
         } else if (time256 == 256) {
-            vsapi->requestFrameFilter(std::min(nright, d->oldvi->numFrames - 1), d->node, frameCtx);
+            vsapi->requestFrameFilter(nrightclip, d->node, frameCtx);
             return nullptr;
         }
 
-        if (nleft < d->oldvi->numFrames && nright < d->oldvi->numFrames) { // for the good estimation case
+        if (nleft < d->oldvi->numFrames && nright >= 0) { // for the good estimation case
             if (d->extraMask)
                 vsapi->requestFrameFilter(nleft, d->mvfw, frameCtx); // requests nleft - off, nleft
             vsapi->requestFrameFilter(nright, d->mvfw, frameCtx);    // requests nleft, nleft + off
@@ -118,7 +120,7 @@ static const VSFrame *VS_CC flowfpsGetFrame(int n, int activationReason, void *i
         vsapi->requestFrameFilter(std::min(nleft, d->oldvi->numFrames - 1), d->node, frameCtx);
 
         if (d->blend)
-            vsapi->requestFrameFilter(std::min(nright, d->oldvi->numFrames - 1), d->node, frameCtx);
+            vsapi->requestFrameFilter(nrightclip, d->node, frameCtx);
 
     } else if (activationReason == arAllFramesReady) {
         VSFrame *dst = nullptr;
@@ -133,15 +135,16 @@ static const VSFrame *VS_CC flowfpsGetFrame(int n, int activationReason, void *i
             if (off > 1)
                 time256 = time256 / off;
 
-            int nright = nleft + off;
+            int nright = ReferenceFrame(nleft, off, d->oldvi->numFrames); // -1 past the end, where the last frame is used
+            int nrightclip = nright >= 0 ? nright : d->oldvi->numFrames - 1;
 
             if (time256 == 0) {
                 return PassThroughWithFpsDuration(vsapi->getFrameFilter(std::min(nleft, d->oldvi->numFrames - 1), d->node, frameCtx), d->vi.fpsNum, d->vi.fpsDen, core, vsapi); // simply left
             } else if (time256 == 256) {
-                return PassThroughWithFpsDuration(vsapi->getFrameFilter(std::min(nright, d->oldvi->numFrames - 1), d->node, frameCtx), d->vi.fpsNum, d->vi.fpsDen, core, vsapi); // simply right
+                return PassThroughWithFpsDuration(vsapi->getFrameFilter(nrightclip, d->node, frameCtx), d->vi.fpsNum, d->vi.fpsDen, core, vsapi); // simply right
             }
 
-            bool vectorsLoadFrame = (nleft < d->oldvi->numFrames && nright < d->oldvi->numFrames);
+            bool vectorsLoadFrame = (nleft < d->oldvi->numFrames && nright >= 0);
 
             MotionBlockPyramid vectorsF(vectorsLoadFrame ? vsapi->getFrameFilter(nright, d->mvfw, frameCtx) : nullptr, 1, d->prefix, vsapi, d->mvfwGeometry);
             MotionBlockPyramid vectorsB(vectorsLoadFrame ? vsapi->getFrameFilter(nleft, d->mvbw, frameCtx) : nullptr, 1, d->prefix, vsapi, d->mvbwGeometry);
@@ -275,7 +278,7 @@ static const VSFrame *VS_CC flowfpsGetFrame(int n, int activationReason, void *i
             } else {
                 if (d->blend) {
                     const VSFrame *src = vsapi->getFrameFilter(std::min(nleft, d->oldvi->numFrames - 1), d->node, frameCtx);
-                    const VSFrame *ref = vsapi->getFrameFilter(std::min(nright, d->oldvi->numFrames - 1), d->node, frameCtx);
+                    const VSFrame *ref = vsapi->getFrameFilter(nrightclip, d->node, frameCtx);
                     VSFrame *dst = vsapi->newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src, core);
                     SetFpsDuration(dst, d->vi.fpsNum, d->vi.fpsDen, vsapi);
 
@@ -405,9 +408,21 @@ static void VS_CC flowfpsCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
         }
 
         vsh::reduceRational(&d->vi.fpsNum, &d->vi.fpsDen);
-        vsh::muldivRational(&d->fa, &d->fb, d->vi.fpsDen, d->vi.fpsNum);
 
-        d->vi.numFrames = (int)(d->vi.numFrames * d->fb / d->fa);
+        // the products have to fit in 64 bits, including those with a frame number in flowfpsGetFrame
+        constexpr int64_t maxProduct = std::numeric_limits<int64_t>::max();
+        if (d->vi.fpsDen > maxProduct / d->fa || d->vi.fpsNum > maxProduct / d->fb)
+            throw std::runtime_error("num or den is too large in combination with the input clip's framerate");
+        vsh::muldivRational(&d->fa, &d->fb, d->vi.fpsDen, d->vi.fpsNum);
+        if (d->fb > maxProduct / d->vi.numFrames)
+            throw std::runtime_error("num or den is too large in combination with the input clip's framerate");
+
+        const int64_t numFrames = d->vi.numFrames * d->fb / d->fa;
+        if (numFrames < 1)
+            throw std::runtime_error("the output would have no frames at this framerate");
+        if (numFrames > std::numeric_limits<int>::max())
+            throw std::runtime_error("the output would have too many frames at this framerate");
+        d->vi.numFrames = static_cast<int>(numFrames);
     } catch (const std::exception &e) {
         vsapi->mapSetError(out, ("FlowFPS: " + std::string(e.what())).c_str());
         return;

@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 
@@ -60,10 +61,10 @@ struct AnalyseData {
 static const VSFrame *VS_CC analyseGetFrame(int n, int activationReason, void *instanceData, [[maybe_unused]] void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) noexcept {
     AnalyseData *d = reinterpret_cast<AnalyseData *>(instanceData);
 
-    int nref = n + d->deltaFrame;
+    const int nref = ReferenceFrame(n, d->deltaFrame, d->vi->numFrames);
 
     if (activationReason == arInitial) {
-        if (nref >= 0 && nref < d->vi->numFrames) {
+        if (nref >= 0) {
             vsapi->requestFrameFilter(std::min(n, nref), d->node, frameCtx);
             vsapi->requestFrameFilter(std::max(n, nref), d->node, frameCtx);
         } else {
@@ -77,7 +78,7 @@ static const VSFrame *VS_CC analyseGetFrame(int n, int activationReason, void *i
 
             MotionBlockPyramid vectorFields(srcFramePyramid, d->nBlkSizeX, d->nBlkSizeY, d->nOverlapX, d->nOverlapY, d->levels, d->chroma, d->deltaFrame);
 
-            if (nref >= 0 && nref < d->vi->numFrames) {
+            if (nref >= 0) {
                 const VSFrame *ref = vsapi->getFrameFilter(nref, d->node, frameCtx);
                 FramePyramid refFramePyramid(ref, -1, d->prefix, vsapi, d->superGeometry);
 
@@ -162,6 +163,9 @@ static void VS_CC analyseCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
         if (err)
             d->lsad = 400; // truemotion was 1200 here
 
+        if (d->lsad < 0)
+            throw std::runtime_error("lsad must be non-negative");
+
         d->plevel = vsapi->mapGetIntSaturated(in, "plevel", 0, &err);
         if (err)
             d->plevel = 1;
@@ -227,6 +231,9 @@ static void VS_CC analyseCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
         if (d->deltaFrame == 0)
             throw std::runtime_error("delta can't be 0");
 
+        if (d->deltaFrame == std::numeric_limits<int>::min()) // can't be negated, which the filters that use the vectors rely on
+            throw std::runtime_error("delta must be at least " + std::to_string(-std::numeric_limits<int>::max()));
+
         MotionBlockPyramid DryRun(super, d->nBlkSizeX, d->nBlkSizeY, d->nOverlapX, d->nOverlapY, d->levels, d->chroma, d->deltaFrame);
 
     } catch (const std::exception &e) {
@@ -243,7 +250,7 @@ static void VS_CC analyseCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
 }
 
 
-static void VS_CC analyseManyCreate(const VSMap *in, VSMap *out, [[maybe_unused]] void *userData, VSCore *core, const VSAPI *vsapi) noexcept {
+static void VS_CC analyseManyCreate(const VSMap *in, VSMap *out, void *userData, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) noexcept {
     int err;
 
     int radius = vsapi->mapGetIntSaturated(in, "radius", 0, &err);
@@ -263,11 +270,16 @@ static void VS_CC analyseManyCreate(const VSMap *in, VSMap *out, [[maybe_unused]
         return;
     }
 
+    if (static_cast<int64_t>(radius) * delta > std::numeric_limits<int>::max()) {
+        vsapi->mapSetError(out, "AnalyseMany: radius times delta is too large");
+        return;
+    }
+
     VSMap *args = vsapi->createMap();
     vsapi->copyMap(in, args);
     vsapi->mapDeleteKey(args, "radius");
 
-    VSPlugin *thisPlugin = vsapi->getPluginByID("com.vapoursynth.mvutensils", core);
+    VSPlugin *thisPlugin = static_cast<VSPlugin *>(userData); // looking it up by id fails when it was loaded with another one
 
     for (int r = 1; r <= radius; ++r) {
         auto InvokeAnalyse = [&](int delta) {
@@ -344,5 +356,5 @@ void analyseRegister(VSPlugin *plugin, const VSPLUGINAPI *vspapi) noexcept {
                  "radius:int:opt;"
                  "prefix:data:opt;",
                  "clip:vnode[];",
-                 analyseManyCreate, nullptr, plugin);
+                 analyseManyCreate, plugin, plugin);
 }

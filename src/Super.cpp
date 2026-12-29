@@ -28,8 +28,6 @@ struct SuperData {
     int nOverlapX;
     int nOverlapY;
 
-    bool usePelClip;
-
     std::string prefix;
 
     const VSAPI *vsapi;
@@ -47,7 +45,7 @@ static const VSFrame *VS_CC superGetFrame(int n, int activationReason, void *ins
 
     if (activationReason == arInitial) {
         vsapi->requestFrameFilter(n, d->node, frameCtx);
-        if (d->usePelClip)
+        if (d->pelclip)
             vsapi->requestFrameFilter(n, d->pelclip, frameCtx);
     } else if (activationReason == arAllFramesReady) {
         VSFrame *dst = nullptr;
@@ -58,7 +56,7 @@ static const VSFrame *VS_CC superGetFrame(int n, int activationReason, void *ins
             src = vsapi->getFrameFilter(n, d->node, frameCtx);
             dst = vsapi->copyFrame(src, core);
 
-            if (d->usePelClip) {
+            if (d->pelclip) {
                 srcPel = vsapi->getFrameFilter(n, d->pelclip, frameCtx);
                 FramePyramid pyramid(src, d->nLevels, d->nBlkSizeX, d->nBlkSizeY, d->nOverlapX, d->nOverlapY, d->nHPad, d->nVPad, d->rfilter, d->nPel, srcPel, core, vsapi);
                 vsapi->freeFrame(srcPel);
@@ -152,23 +150,22 @@ static void VS_CC superCreate(const VSMap *in, VSMap *out, [[maybe_unused]] void
             d->nLevels = nLevelsMax;
 
         d->pelclip = vsapi->mapGetNode(in, "pelclip", 0, &err);
-        const VSVideoInfo *pelvi = d->pelclip ? vsapi->getVideoInfo(d->pelclip) : nullptr;
+        if (d->pelclip) {
+            if (d->nPel == 1)
+                throw std::runtime_error("pelclip can't be used with pel=1, it supplies the sub-pixel positions of pel=2 and 4");
 
-        if (pelvi && (!vsh::isConstantVideoFormat(pelvi) || !vsh::isSameVideoFormat(&pelvi->format, &d->vi.format)))
-            throw std::runtime_error("pelclip must have the same format as the input clip, and it must have constant dimensions");
+            const VSVideoInfo *pelvi = vsapi->getVideoInfo(d->pelclip);
 
-        d->usePelClip = false;
-        if (pelvi && (d->nPel >= 2)) {
+            if (!vsh::isConstantVideoFormat(pelvi) || !vsh::isSameVideoFormat(&pelvi->format, &d->vi.format))
+                throw std::runtime_error("pelclip must have the same format as the input clip, and it must have constant dimensions");
+
             if ((pelvi->width != d->vi.width * d->nPel) ||
                 (pelvi->height != d->vi.height * d->nPel))
                 throw std::runtime_error("pelclip's dimensions must be pel times the input clip's dimensions");
 
             if (pelvi->numFrames != d->vi.numFrames)
                 throw std::runtime_error("pelclip's length must match the input clip's length");
-
-            d->usePelClip = true;
         }
-
 
     } catch (const std::exception &e) {
         vsapi->mapSetError(out, ("Super: " + std::string(e.what())).c_str());
@@ -180,7 +177,7 @@ static void VS_CC superCreate(const VSMap *in, VSMap *out, [[maybe_unused]] void
         { d->pelclip, rpStrictSpatial }
     };
 
-    vsapi->createVideoFilter(out, "Super", &d->vi, superGetFrame, filterFree<SuperData>, fmParallel, deps, d->usePelClip ? 2 : 1, d.get(), core);
+    vsapi->createVideoFilter(out, "Super", &d->vi, superGetFrame, filterFree<SuperData>, fmParallel, deps, d->pelclip ? 2 : 1, d.get(), core);
     d.release();
 }
 

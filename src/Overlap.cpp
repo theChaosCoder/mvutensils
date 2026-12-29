@@ -33,82 +33,31 @@ void OverlapWindows::Init(int nx, int ny, int ox, int oy) {
     this->oy = oy;
     this->size = nx * ny;
 
-    //  windows
-    fWin1UVx.resize(nx);
-    fWin1UVxfirst.resize(nx);
-    fWin1UVxlast.resize(nx);
-    for (int i = 0; i < ox; i++) {
-        fWin1UVx[i] = cosf(std::numbers::pi_v<float> * (i - ox + 0.5f) / (ox * 2));
-        fWin1UVx[i] = fWin1UVx[i] * fWin1UVx[i];  // left window (rised cosine)
-        fWin1UVxfirst[i] = 1;                                 // very first window
-        fWin1UVxlast[i] = fWin1UVx[i];                  // very last
-    }
-    for (int i = ox; i < nx - ox; i++) {
-        fWin1UVx[i] = 1;
-        fWin1UVxfirst[i] = 1; // very first window
-        fWin1UVxlast[i] = 1;  // very last
-    }
-    for (int i = nx - ox; i < nx; i++) {
-        fWin1UVx[i] = cosf(std::numbers::pi_v<float> * (i - nx + ox + 0.5f) / (ox * 2));
-        fWin1UVx[i] = fWin1UVx[i] * fWin1UVx[i];  // right window (falled cosine)
-        fWin1UVxfirst[i] = fWin1UVx[i];                 // very first window
-        fWin1UVxlast[i] = 1;                                  // very last
-    }
-
-    fWin1UVy.resize(ny);
-    fWin1UVyfirst.resize(ny);
-    fWin1UVylast.resize(ny);
-    for (int i = 0; i < oy; i++) {
-        fWin1UVy[i] = cosf(std::numbers::pi_v<float> * (i - oy + 0.5f) / (oy * 2));
-        fWin1UVy[i] = fWin1UVy[i] * fWin1UVy[i];  // left window (rised cosine)
-        fWin1UVyfirst[i] = 1;                                 // very first window
-        fWin1UVylast[i] = fWin1UVy[i];                  // very last
-    }
-    for (int i = oy; i < ny - oy; i++) {
-        fWin1UVy[i] = 1;
-        fWin1UVyfirst[i] = 1; // very first window
-        fWin1UVylast[i] = 1;  // very last
-    }
-    for (int i = ny - oy; i < ny; i++) {
-        fWin1UVy[i] = cosf(std::numbers::pi_v<float> * (i - ny + oy + 0.5f) / (oy * 2));
-        fWin1UVy[i] = fWin1UVy[i] * fWin1UVy[i];  // right window (falled cosine)
-        fWin1UVyfirst[i] = fWin1UVy[i];                 // very first window
-        fWin1UVylast[i] = 1;                                  // very last
-    }
-
-    Overlap9Windows.resize(size * 9);
-
-    int16_t *winOverUVTL = Overlap9Windows.data();
-    int16_t *winOverUVTM = Overlap9Windows.data() + size;
-    int16_t *winOverUVTR = Overlap9Windows.data() + size * 2;
-    int16_t *winOverUVML = Overlap9Windows.data() + size * 3;
-    int16_t *winOverUVMM = Overlap9Windows.data() + size * 4;
-    int16_t *winOverUVMR = Overlap9Windows.data() + size * 5;
-    int16_t *winOverUVBL = Overlap9Windows.data() + size * 6;
-    int16_t *winOverUVBM = Overlap9Windows.data() + size * 7;
-    int16_t *winOverUVBR = Overlap9Windows.data() + size * 8;
-
-    for (int j = 0; j < ny; j++) {
-        for (int i = 0; i < nx; i++) {
-            winOverUVTL[i] = (int)(fWin1UVyfirst[j] * fWin1UVxfirst[i] * 2048 + 0.5f);
-            winOverUVTM[i] = (int)(fWin1UVyfirst[j] * fWin1UVx[i] * 2048 + 0.5f);
-            winOverUVTR[i] = (int)(fWin1UVyfirst[j] * fWin1UVxlast[i] * 2048 + 0.5f);
-            winOverUVML[i] = (int)(fWin1UVy[j] * fWin1UVxfirst[i] * 2048 + 0.5f);
-            winOverUVMM[i] = (int)(fWin1UVy[j] * fWin1UVx[i] * 2048 + 0.5f);
-            winOverUVMR[i] = (int)(fWin1UVy[j] * fWin1UVxlast[i] * 2048 + 0.5f);
-            winOverUVBL[i] = (int)(fWin1UVylast[j] * fWin1UVxfirst[i] * 2048 + 0.5f);
-            winOverUVBM[i] = (int)(fWin1UVylast[j] * fWin1UVx[i] * 2048 + 0.5f);
-            winOverUVBR[i] = (int)(fWin1UVylast[j] * fWin1UVxlast[i] * 2048 + 0.5f);
+    // The weights along one axis: raised cosines over the overlap with each neighbour, 1 everywhere else.
+    // neighbours: 1 = the previous block, 2 = the next one, 3 = both
+    auto axis = [](int n, int o, int neighbours) {
+        std::vector<float> w(n, 1.0f);
+        for (int i = 0; i < o; i++) {
+            const float rising = cosf(std::numbers::pi_v<float> * (i - o + 0.5f) / (o * 2));
+            const float falling = cosf(std::numbers::pi_v<float> * (i + 0.5f) / (o * 2));
+            if (neighbours & 1)
+                w[i] = rising * rising;
+            if (neighbours & 2)
+                w[n - o + i] = falling * falling;
         }
-        winOverUVTL += nx;
-        winOverUVTM += nx;
-        winOverUVTR += nx;
-        winOverUVML += nx;
-        winOverUVMM += nx;
-        winOverUVMR += nx;
-        winOverUVBL += nx;
-        winOverUVBM += nx;
-        winOverUVBR += nx;
+        return w;
+    };
+
+    windows.resize(size * 16);
+    int16_t *win = windows.data(); // in the order GetWindow expects
+    for (int neighboursY = 0; neighboursY < 4; neighboursY++) {
+        const std::vector<float> wy = axis(ny, oy, neighboursY);
+        for (int neighboursX = 0; neighboursX < 4; neighboursX++) {
+            const std::vector<float> wx = axis(nx, ox, neighboursX);
+            for (int j = 0; j < ny; j++)
+                for (int i = 0; i < nx; i++)
+                    *win++ = static_cast<int16_t>(wy[j] * wx[i] * 2048 + 0.5f);
+        }
     }
 }
 

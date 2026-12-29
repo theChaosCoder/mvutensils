@@ -24,19 +24,14 @@ class OverlapWindows {
     int oy = -1;
     int size = -1; // full window size= nx*ny
 
-    std::vector<int16_t> Overlap9Windows;
-
-    std::vector<float> fWin1UVx;
-    std::vector<float> fWin1UVxfirst;
-    std::vector<float> fWin1UVxlast;
-    std::vector<float> fWin1UVy;
-    std::vector<float> fWin1UVyfirst;
-    std::vector<float> fWin1UVylast;
+    std::vector<int16_t> windows; // one for every combination of neighbours a block can have
 public:
     OverlapWindows() = default;
     void Init(int nx, int ny, int ox, int oy);
-    const int16_t *GetWindow(int i) const {
-        return Overlap9Windows.data() + size * i;
+    // The window of block (bx, by), which fades out only towards the neighbours it has
+    const int16_t *GetWindow(int bx, int by, int nBlkX, int nBlkY) const {
+        auto neighbours = [](int b, int nBlk) { return (b > 0 ? 1 : 0) + (b < nBlk - 1 ? 2 : 0); };
+        return windows.data() + size * (neighbours(by, nBlkY) * 4 + neighbours(bx, nBlkX));
     }
 };
 

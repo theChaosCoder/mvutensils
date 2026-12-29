@@ -39,6 +39,11 @@ static MVU_FORCE_INLINE void st_pix(uint8_t *p, __m256i v) {
     }
 }
 
+// RoundShare
+static MVU_FORCE_INLINE __m256i round_share(__m256i v) {
+    return _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(v, _mm256_set1_epi32(127)), _mm256_srli_epi32(v, 31)), 8);
+}
+
 // (a*b + 256) >> 8 per 32-bit lane via 64-bit products (exact even when a*b overflows int32).
 static MVU_FORCE_INLINE __m256i mul_round8(__m256i a, __m256i b) {
     const __m256i c256 = _mm256_set1_epi64x(256);
@@ -80,7 +85,7 @@ static void flowinter_impl(uint8_t *MVU_RESTRICT pdst, ptrdiff_t dst_pitch,
     const __m256i v32768 = _mm256_set1_epi32(32768), v256 = _mm256_set1_epi32(256);
     const __m256i vtime = _mm256_set1_epi32(time256), vit = _mm256_set1_epi32(it);
     auto motion = [&](const uint16_t *VX, int scale) {
-        return _mm256_srai_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(ld_u16(VX), v32768), _mm256_set1_epi32(scale)), 8);
+        return round_share(_mm256_mullo_epi32(_mm256_sub_epi32(ld_u16(VX), v32768), _mm256_set1_epi32(scale)));
     };
 
     for (int h = 0; h < height; h++) {
@@ -133,7 +138,7 @@ static void flowinterextra_impl(uint8_t *MVU_RESTRICT pdst, ptrdiff_t dst_pitch,
     const __m256i v32768 = _mm256_set1_epi32(32768), v256 = _mm256_set1_epi32(256);
     const __m256i vtime = _mm256_set1_epi32(time256), vit = _mm256_set1_epi32(it);
     auto motion = [&](const uint16_t *VX, int scale) {
-        return _mm256_srai_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(ld_u16(VX), v32768), _mm256_set1_epi32(scale)), 8);
+        return round_share(_mm256_mullo_epi32(_mm256_sub_epi32(ld_u16(VX), v32768), _mm256_set1_epi32(scale)));
     };
 
     for (int h = 0; h < height; h++) {
@@ -184,7 +189,7 @@ static void flowinter_f32_impl(uint8_t *MVU_RESTRICT pdst, ptrdiff_t dst_pitch,
     const __m256 v256f = _mm256_set1_ps(256.0f), inv256 = _mm256_set1_ps(1.0f / 256.0f);
     const __m256 vtimef = _mm256_set1_ps((float)time256), vitf = _mm256_set1_ps((float)it);
     auto motion = [&](const uint16_t *VX, int scale) {
-        return _mm256_srai_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(ld_u16(VX), v32768), _mm256_set1_epi32(scale)), 8);
+        return round_share(_mm256_mullo_epi32(_mm256_sub_epi32(ld_u16(VX), v32768), _mm256_set1_epi32(scale)));
     };
 
     for (int h = 0; h < height; h++) {
@@ -232,7 +237,7 @@ static void flowinterextra_f32_impl(uint8_t *MVU_RESTRICT pdst, ptrdiff_t dst_pi
     const __m256 v256f = _mm256_set1_ps(256.0f), inv256 = _mm256_set1_ps(1.0f / 256.0f);
     const __m256 vtimef = _mm256_set1_ps((float)time256), vitf = _mm256_set1_ps((float)it);
     auto motion = [&](const uint16_t *VX, int scale) {
-        return _mm256_srai_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(ld_u16(VX), v32768), _mm256_set1_epi32(scale)), 8);
+        return round_share(_mm256_mullo_epi32(_mm256_sub_epi32(ld_u16(VX), v32768), _mm256_set1_epi32(scale)));
     };
 
     for (int h = 0; h < height; h++) {
@@ -262,7 +267,7 @@ static void flowinterextra_f32_impl(uint8_t *MVU_RESTRICT pdst, ptrdiff_t dst_pi
     }
 }
 
-// flowFetch: motion-compensated copy -- one gather + store per pixel, no blend (motion rounds +128).
+// flowFetch: motion-compensated copy -- one gather + store per pixel, no blend.
 template <int S>
 static void flowfetch_impl(uint8_t *MVU_RESTRICT pdst, ptrdiff_t dst_pitch, const PyramidPlane &pref,
         const uint16_t *VXFull, const uint16_t *VYFull, ptrdiff_t tilePitch,
@@ -275,9 +280,9 @@ static void flowfetch_impl(uint8_t *MVU_RESTRICT pdst, ptrdiff_t dst_pitch, cons
     const ptrdiff_t tp = tilePitch / (ptrdiff_t)sizeof(uint16_t);
     const int nPelLog = ilog2(pref.nPel);
     const __m256i lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-    const __m256i v32768 = _mm256_set1_epi32(32768), v128 = _mm256_set1_epi32(128), vtime = _mm256_set1_epi32(time256);
-    auto motion = [&](const uint16_t *V) { // ((V - 32768)*time256 + 128) >> 8
-        return _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(ld_u16(V), v32768), vtime), v128), 8);
+    const __m256i v32768 = _mm256_set1_epi32(32768), vtime = _mm256_set1_epi32(time256);
+    auto motion = [&](const uint16_t *V) {
+        return round_share(_mm256_mullo_epi32(_mm256_sub_epi32(ld_u16(V), v32768), vtime));
     };
 
     for (int h = 0; h < height; h++) {

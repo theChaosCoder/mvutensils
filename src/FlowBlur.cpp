@@ -110,7 +110,7 @@ static void FlowBlur_scalar(uint8_t * MVU_RESTRICT pdst8, ptrdiff_t dst_pitch, c
                 int vxF = vxF0;
                 int vyF = vyF0;
                 for (int i = 0; i < mF; i++) {
-                    blurredsum += *reinterpret_cast<const PixelType *>(pref.GetPointer<PixelType>((vxF >> 8) + xBase, (vyF >> 8) + yBase));
+                    blurredsum += *reinterpret_cast<const PixelType *>(pref.GetPointer<PixelType>(RoundShare(vxF) + xBase, RoundShare(vyF) + yBase));
                     vxF += vxF0;
                     vyF += vyF0;
                 }
@@ -122,7 +122,7 @@ static void FlowBlur_scalar(uint8_t * MVU_RESTRICT pdst8, ptrdiff_t dst_pitch, c
                 int vxB = vxB0;
                 int vyB = vyB0;
                 for (int i = 0; i < mB; i++) {
-                    blurredsum += *reinterpret_cast<const PixelType *>(pref.GetPointer<PixelType>((vxB >> 8) + xBase, (vyB >> 8) + yBase));
+                    blurredsum += *reinterpret_cast<const PixelType *>(pref.GetPointer<PixelType>(RoundShare(vxB) + xBase, RoundShare(vyB) + yBase));
                     vxB += vxB0;
                     vyB += vyB0;
                 }

@@ -10,7 +10,7 @@ Usage hints
 ===========
 
 Super/Recalculate:
-    * Recalculate only needs a single level super clip so remember to pass levels=1 to save memory and speed things up and save memory
+    * Recalculate only needs a single level super clip so remember to pass onelevel=True to save memory and speed things up
 
 Degrain:
     * mvu.Degrain(clip, super, mvu.AnalyseMany(super, radius=3))
@@ -49,6 +49,8 @@ Changes
 
     * Greatly reduced memory usage
 
+    * pelclip together with pel=1 is an error, it used to be ignored
+
     * With pel=4 the last row and column of the quarter-pel planes are computed like the rest, as if the padding went on, instead of being left with whatever the frame's memory held
 
 * Analyse/Recalculate:    
@@ -83,11 +85,15 @@ Changes
     * Speedups due to no longer testing the same motion vector predictors multiple times
 
     * Removed the fields and tff arguments: on separated fields the search finds the half-line offset between fields of opposite parity by itself. Analyse only used the arguments to move two starting points of its search, which made no measurable difference, and Recalculate never used them
+
+    * Removed the meander argument from Recalculate, it never changed anything since no block depends on the ones before it there
     
 * AnalyseMany:
     * A helper function to generate multiple analysis clips quickly to pass to DegrainN and friends, takes the same arguments as Analyse except that delta is a positive number controlling the step size backward and forward. The radius argument determines how many vectors are produced and defaults to 1. For example radius=2 will return [Analyse(delta=1), Analyse(delta=-1), Analyse(delta=2), Analyse(delta=-2)]
     
 * Compensate:
+    * Chroma vectors are rounded toward zero like in the search that found them. They used to be rounded down, which took the chroma of blocks with odd negative vectors from another place than the search had compared
+
     * Removed scbehavior argument, its only function was to decide which source frame to copy the unprocessed parts of the frame from around scene changes
 
     * Removed the fields and tff arguments: vectors between fields of opposite parity already contain the half-line offset, which they added a second time
@@ -102,6 +108,8 @@ Changes
     * The thsad and thsadc was combined into a single argument thsad=[luma, chroma] where chroma defaults to luma if not specified
 
     * Added thsad2 from other forks
+
+    * Added weights, an optional bias for every frame in temporal order. Up to version 11 the order was the wrong way round, the first weight belonged to the latest frame
 
     * Greatly reduced memory usage
 
@@ -122,9 +130,15 @@ Changes
     * The ysc argument was renamed to scval and is now float type, it's the exact value written to frames that are determined to be scene changes, note that for floating point you may supply any value (inf, nan, -0) which will break the 0..1 range guarantee, defaults to 0
     
     * The masks are generated at a higher bitdepth unlike avs+ forks where the same 8 bit mask is always upscaled
+
+    * OcclusionMask no longer leaves out the strongest occlusions of forward vectors (negative delta)
+
+    * VectorLengthMask has no time argument, it never had an effect there
     
 
 * Flow:
+    * With time below 100 moving parts of the picture are no longer shifted left and up by a fraction of a sub-pixel step
+
     * Improved internal mask resizing quality
     
     * Greatly reduced memory usage
@@ -134,6 +148,8 @@ Changes
     * Removed the fields and tff arguments: vectors between fields of opposite parity already contain the half-line offset, which they added a second time
 
 * FlowBlur
+    * Moving parts of the picture are no longer shifted right and down by a fraction of a sub-pixel step
+
     * Improved internal mask resizing quality
     
     * Greatly reduced memory usage
@@ -141,6 +157,8 @@ Changes
     * The mvbw and mvfw argumets were replaced with vectors=[mvbw, mvfw] so it interacts better with AnalyseMany
     
 * FlowInter
+    * Moving parts of the interpolated picture are no longer shifted right and down by a fraction of a sub-pixel step
+
     * Improved internal mask resizing quality
     
     * Greatly reduced memory usage
@@ -148,6 +166,8 @@ Changes
     * The mvbw and mvfw argumets were replaced with vectors=[mvbw, mvfw] so it interacts better with AnalyseMany
 
 * FlowFPS
+    * Moving parts of the interpolated picture are no longer shifted right and down by a fraction of a sub-pixel step
+
     * Improved internal mask resizing quality
     
     * Greatly reduced memory usage

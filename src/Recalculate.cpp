@@ -25,7 +25,6 @@ struct RecalculateData {
     SearchType searchType;
 
     int pnew;  
-    bool meander;
 
     bool useSatd;
 
@@ -53,8 +52,8 @@ static const VSFrame *VS_CC recalculateGetFrame(int n, int activationReason, voi
 
     // As in Analyse, a frame whose reference lies outside the super clip gets no vectors, also when the vector clip, which
     // may be longer, has some for it: they belong to a reference this super doesn't have
-    const int nref = n + d->deltaFrame;
-    const bool hasRef = nref >= 0 && nref < d->vi->numFrames;
+    const int nref = ReferenceFrame(n, d->deltaFrame, d->vi->numFrames);
+    const bool hasRef = nref >= 0;
 
     if (activationReason == arInitial) {
         vsapi->requestFrameFilter(n, d->vectors, frameCtx);
@@ -77,7 +76,7 @@ static const VSFrame *VS_CC recalculateGetFrame(int n, int activationReason, voi
 
             // without a reference the old vectors weren't loaded, and recalculating only the metadata never reads it
             fgop.RecalculateMVs(pSrcGOF, pRefGOF ? *pRefGOF : pSrcGOF, d->nBlkSizeX, d->nBlkSizeY, d->nOverlapX, d->nOverlapY, d->chroma,
-                d->searchType, d->searchparam, d->nLambda, d->pnew, d->thSAD, d->useSatd, d->smooth, d->meander, d->deltaFrame);
+                d->searchType, d->searchparam, d->nLambda, d->pnew, d->thSAD, d->useSatd, d->smooth, d->deltaFrame);
 
             VSFrame *dst = vsapi->copyFrame(src, core);
             fgop.ExportFrameData(dst, d->prefix, vsapi);
@@ -151,10 +150,6 @@ static void recalculateCreate(const VSMap *in, VSMap *out, [[maybe_unused]] void
         if (err)
             d->pnew = 25;
 
-        d->meander = !!vsapi->mapGetInt(in, "meander", 0, &err);
-        if (err)
-            d->meander = true;
-
         if (d->searchType != SearchType::Logarithmic && d->searchType != SearchType::Exhaustive && d->searchType != SearchType::Hex2 && d->searchType != SearchType::UnevenMultiHexagon && d->searchType != SearchType::Horizontal && d->searchType != SearchType::Vertical)
             throw std::runtime_error("search must be between 0 and 5");
 
@@ -179,7 +174,7 @@ static void recalculateCreate(const VSMap *in, VSMap *out, [[maybe_unused]] void
             d->thSAD += d->thSAD / (super.xRatioUV * super.yRatioUV) * 2;
 
         if (!vectors.IsCompatibleForRecalc(super))
-            throw std::runtime_error("wrong source or super clip frame size");
+            throw std::runtime_error("the vectors must come from a clip with the same dimensions and bit depth as super");
 
     } catch (const std::exception &e) {
         vsapi->mapSetError(out, ("Recalculate: " + std::string(e.what())).c_str());
@@ -232,7 +227,6 @@ void recalculateRegister(VSPlugin *plugin, const VSPLUGINAPI *vspapi) noexcept {
                  "chroma:int:opt;"
                  "pnew:int:opt;"
                  "overlap:int[]:opt;"
-                 "meander:int:opt;"
                  "satd:int:opt;"
                  "prefix:data:opt;",
                  "clip:vnode[];",

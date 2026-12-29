@@ -20,6 +20,7 @@
 
 #include <cmath>
 #include <memory>
+#include <string>
 
 #include <VapourSynth4.h>
 #include <VSConstants4.h>
@@ -180,7 +181,9 @@ static void VS_CC maskCreate(const VSMap *in, VSMap *out, void *userData, VSCore
 
         vectors.ScaleThSCD(d->thscd1, d->thscd2, vectors.bitsPerSample);
 
-        d->fMaskNormFactor = 1.0f / ml;
+        // Long before ml gets this small everything but 0 gives the maximum, so the limit doesn't change the mask. Without it the
+        // scale overflows, and the 0 of still or matching blocks times infinity isn't a number
+        d->fMaskNormFactor = 1.0f / std::max(ml, 1e-10f);
 
         d->time256 = (int)(time * 256 / 100);
 
@@ -200,27 +203,30 @@ static void VS_CC maskCreate(const VSMap *in, VSMap *out, void *userData, VSCore
     d.release();
 }
 
-static constexpr char filterArgs[] =
-    "vectors:vnode;"
-    "ml:float:opt;"
-    "gamma:float:opt;"
-    "time:float:opt;"
-    "scval:float:opt;"
-    "thscd1:int:opt;"
-    "thscd2:float:opt;"
-    "prefix:data:opt;";
-
 void maskRegister(VSPlugin *plugin, const VSPLUGINAPI *vspapi) noexcept {
+    const std::string scaleArgs =
+        "vectors:vnode;"
+        "ml:float:opt;"
+        "gamma:float:opt;";
+    const std::string sceneChangeArgs =
+        "scval:float:opt;"
+        "thscd1:int:opt;"
+        "thscd2:float:opt;"
+        "prefix:data:opt;";
+    // SADMask and OcclusionMask can project the vectors to a time between the two frames, VectorLengthMask shows them as they are
+    const std::string lengthArgs = scaleArgs + sceneChangeArgs;
+    const std::string projectedArgs = scaleArgs + "time:float:opt;" + sceneChangeArgs;
+
     vspapi->registerFunction("VectorLengthMask",
-        filterArgs,
+        lengthArgs.c_str(),
         "clip:vnode;",
         maskCreate, nullptr, plugin);
     vspapi->registerFunction("SADMask",
-        filterArgs,
+        projectedArgs.c_str(),
         "clip:vnode;",
         maskCreate, (void *)1, plugin);
     vspapi->registerFunction("OcclusionMask",
-        filterArgs,
+        projectedArgs.c_str(),
         "clip:vnode;",
         maskCreate, (void *)2, plugin);
 }

@@ -144,6 +144,13 @@ template<typename T>
     return top_field;
 }
 
+// The frame that vectors with this delta refer to from frame n, or -1 if the clip doesn't have it. Any delta can be
+// asked for, so the sum may not fit an int
+[[nodiscard]] inline int ReferenceFrame(int n, int delta, int numFrames) noexcept {
+    const int64_t ref = static_cast<int64_t>(n) + delta;
+    return ref >= 0 && ref < numFrames ? static_cast<int>(ref) : -1;
+}
+
 // Frame requests past the end of a clip are clamped to its last frame, so an input shorter than the clip it is
 // paired with would silently deliver the wrong frames
 inline void CheckClipLength(VSNode *node, const char *name, int minFrames, const char *reference, const VSAPI *vsapi) {

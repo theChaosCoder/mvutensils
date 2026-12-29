@@ -168,11 +168,11 @@ core.mvu.Super(vnode clip, int[] blksize, int[] overlap[, int[] pad=[16, 16], in
 | sharp | int | 0–2 (2) | Sub-pixel interpolation for `pel` > 1: 0 = bilinear, 1 = bicubic, 2 = Wiener (sharpest). |
 | rfilter | int | 0–2 (1) | Pyramid downscale filter: 0 = simple average, 1 = bilinear, 2 = cubic. |
 | onelevel | bint | (False) | Generate every hierarchical level. Only `Analyse` uses more than one level, if the super clip is only passed to other functions set it to `True` to save memory and a small speedup. |
-| pelclip | vnode | (None) | Optional externally-supplied sub-pixel clip instead of generating one internally. |
+| pelclip | vnode | (None) | Optional externally-supplied sub-pixel clip instead of generating one internally, `pel` times as wide and high as `clip`. Can't be used with `pel=1`, which has no sub-pixel positions. |
 
 > **Porting:** `blksize`/`overlap` were optional in mvtools and are now **mandatory** because the
 > super clip pads itself to make edge blocks valid. `hpad`/`vpad` became `pad=[h, v]`, and `levels`
-> became the boolean `onelevel`.
+> became the boolean `onelevel`. `pelclip` with `pel=1` is an error instead of being ignored.
 
 ## Analyse
 
@@ -193,7 +193,7 @@ core.mvu.Analyse(vnode super[, int[] blksize=<from super>, int[] overlap=<from s
 | pelsearch | int | (super's pel) | Radius of the `search` algorithm at the finest level, in sub-pixel units (the default searches ±1 pixel). For logarithmic/diamond it is the initial step size, for hexagon/UMH the search range. |
 | mvlambda | int | (1000) | Weight of the motion-coherence penalty (see [below](#motion-coherence-tuning-mvlambda-lsad-plevel)), **given per 8×8 block**: the value is multiplied internally by `blksizeh·blksizev/64` so the same setting behaves consistently at any block size (the same normalisation `lsad` and `badsad` use), then scaled for bit depth, `pel` and level. Higher favours smooth, spatially consistent fields; `0` disables the penalty and takes the pure lowest-SAD match per block. |
 | chroma | bint | (True) | Include chroma planes in the SAD/SATD metric. |
-| delta | int | (1) | Temporal distance **and direction** of the reference frame. **Positive = backward (past), negative = forward (future).** |
+| delta | int | (1) | Temporal distance **and direction** of the reference frame. **Positive = a later frame (backward vectors, the old `isb=True`), negative = an earlier frame (forward vectors).** |
 | lsad | int | (400) | SAD "knee" that throttles `mvlambda` per block (see [below](#motion-coherence-tuning-mvlambda-lsad-plevel)): the penalty is relaxed on blocks that already match poorly and kept at full strength where the match is good. Given per 8×8 block (scaled by `blksizeh·blksizev/64`), like `mvlambda`. Has **no effect when `mvlambda=0`**. |
 | plevel | int | 0–2 (1) | How `mvlambda` scales across pyramid levels: 0 = constant, 1 = linear with scale, 2 = quadratic. Higher = more smoothing at the coarse levels. |
 | globalmv | bint | (True) | Estimate a global (pan) motion vector and try it as an extra predictor for every block. |
@@ -278,7 +278,7 @@ Re-estimates an existing vector field at (typically) a finer block size, refinin
 already have instead of searching from scratch. Pair it with a halved `blksize`/`overlap`.
 
 ```py
-core.mvu.Recalculate(vnode super, vnode[] vectors[, int thsad=200, bint smooth=True, int[] blksize=<from super>, int search=2, int searchparam=2, int mvlambda=1000, bint chroma=True, int pnew=25, int[] overlap=<from super>, bint meander=True, bint satd=False, str prefix="MVUtensils"])
+core.mvu.Recalculate(vnode super, vnode[] vectors[, int thsad=200, bint smooth=True, int[] blksize=<from super>, int search=2, int searchparam=2, int mvlambda=1000, bint chroma=True, int pnew=25, int[] overlap=<from super>, bint satd=False, str prefix="MVUtensils"])
 ```
 
 `vectors` takes a single vector clip or a whole list, and the result is the list of refined clips in
@@ -293,7 +293,7 @@ out = core.mvu.Degrain(clip, super, vectors)
 
 | Parameter | Type | Options (Default) | Description |
 | --- | --- | --- | --- |
-| super | vnode | (required) | Super clip. Only one level is needed. Unlike the filters that merely consume vectors, its bit depth must equal the one the vectors were analysed at — see [below](#recalculate-and-bit-depth). Its `pel` may differ from the vectors': they are rescaled, and the result has the super's `pel`. |
+| super | vnode | (required) | Super clip, made from a clip of the same resolution as the one the vectors were analysed on. Only one level is needed. Unlike the filters that merely consume vectors, its bit depth must equal the one the vectors were analysed at — see [below](#recalculate-and-bit-depth). Its `pel` may differ from the vectors': they are rescaled, and the result has the super's `pel`. |
 | vectors | vnode[] | (required) | Vector clip(s) to refine — a single clip or a whole list (e.g. an `AnalyseMany` set). The recalculated clips are returned as a list in the same order, as long as `super`; as in `Analyse`, a frame whose reference lies outside `super` gets no vectors. |
 | thsad | int | (200) | Blocks whose SAD is below this keep their vector; worse blocks are re-searched. |
 | smooth | bint | (True) | Interpolate the new (finer) vector field from neighbours (True) or take the nearest old vector (False). `smooth=False` roughly matches the old `divide=1` behaviour, `smooth=True` ≈ `divide=2`. |
@@ -302,7 +302,7 @@ out = core.mvu.Degrain(clip, super, vectors)
 
 `search` picks the algorithm as in [Analyse](#analyse), but since `Recalculate` works on a single level,
 `searchparam` is directly that algorithm's radius, in sub-pixel units (the role `pelsearch` plays in
-`Analyse`). Other parameters (`mvlambda`, `chroma`, `pnew`, `meander`, `satd`) behave exactly as in
+`Analyse`). Other parameters (`mvlambda`, `chroma`, `pnew`, `satd`) behave exactly as in
 [Analyse](#analyse).
 
 `Recalculate` deliberately has **no `lsad`** (nor `plevel`, `globalmv`, `pzero`, `pglobal`,
@@ -318,7 +318,8 @@ started from.
 > `AnalyseMany` set is refined in one call instead of recalculating each clip separately. It will also
 > raise an error if the chosen `blksize`/`overlap` can't cover the whole frame (unlike `Super`, which
 > pads). Halving `blksize`+`overlap` and reusing the existing super usually works, unusual splits may
-> need a new super clip. `fields`/`tff` were removed; they never changed its vectors.
+> need a new super clip. `fields`/`tff` and `meander` were removed;
+> they never changed its vectors.
 
 ### Recalculate and bit depth
 
@@ -363,7 +364,7 @@ core.mvu.Degrain(vnode clip, vnode super, vnode[] vectors[, int[] thsad=[400, 40
 | thsad2 | int[] | (= `thsad`) | SAD `[luma, chroma]` for the **furthest** references (temporal distance `radius`). Each reference at distance `d` in `1…radius` uses a raised-cosine interpolation between `thsad` (at `d=1`) and `thsad2` (at `d=radius`). Setting `thsad2` below `thsad` keeps good compensation for low-SAD blocks at large radii while cutting the blur the far frames would otherwise add. Defaults to `thsad` (a flat threshold, the classic behaviour); has no effect at radius 1, which has no distant reference. |
 | planes | int[] | ([0, 1, 2]) | Which planes to process; unprocessed planes are copied. |
 | limit | float[] | ([inf, inf]) | Maximum absolute change per pixel `[luma, chroma]`. Non-finite (`inf`/`nan`) or a value above the format maximum disables limiting. |
-| weights | int[] | (None) | Optional per-frame bias applied on top of the SAD-derived weights, in temporal order `[bw_radius, …, bw_1, centre, fw_1, …, fw_radius]` — exactly `2·radius + 1` non-negative values. Each reference's (and the source's) weight is multiplied by its entry before the weights are normalised, so only the ratios matter — the upper limit (≈2,800,000 at radius 1, falling to ≈164,000 at radius 25) exists purely to keep the internal weight sum inside a 32-bit int and is far beyond any real use. Omitted (or all-equal) leaves the default SAD weighting unchanged. |
+| weights | int[] | (None) | Optional per-frame bias applied on top of the SAD-derived weights, in temporal order from the earliest frame to the latest, `[previous_radius, …, previous_1, centre, next_1, …, next_radius]` — exactly `2·radius + 1` non-negative values. Each reference's (and the source's) weight is multiplied by its entry before the weights are normalised, so only the ratios matter — the upper limit (≈2,800,000 at radius 1, falling to ≈164,000 at radius 25) exists purely to keep the internal weight sum inside a 32-bit int and is far beyond any real use. Omitted (or all-equal) leaves the default SAD weighting unchanged. |
 | centersuper | vnode | (None) | Optional super clip that supplies the centre frame, and the reference for `limit`, instead of `super`, which then only supplies the references. It must be created with the same `blksize`, `overlap`, `pel` and `pad` as `super` and have at least as many frames as `clip`; only its first level is used, so `onelevel=True` is enough. See [the centre frame](#the-centre-frame). |
 
 > **Porting:** the per-direction `mvbw*/mvfw*` arguments are now the single `vectors` list, the
@@ -420,7 +421,7 @@ core.mvu.Compensate(vnode clip, vnode super, vnode vectors[, int thsad=10000, fl
 | super | vnode | (required) | Super clip. |
 | vectors | vnode | (required) | A single vector clip (one direction). |
 | thsad | int | (10000) | Blocks whose SAD exceeds this are taken from the source instead of the compensated reference. |
-| time | float | 0–100 (100.0) | Temporal position of the compensation, as a percentage toward the reference frame. |
+| time | float | 0–100 (100.0) | How much of each block's motion is compensated, in percent: 100 puts the blocks where they are in the current frame, 0 leaves them where they are in the reference frame and 50 is halfway between the two. |
 
 > **Porting:** the `scbehavior`, `fields` and `tff` arguments were removed; vectors between fields of opposite parity already contain the half-line offset,
 > which `fields=True` added a second time.
@@ -439,7 +440,7 @@ core.mvu.Flow(vnode clip, vnode super, vnode vectors[, float time=100.0, int ths
 | clip | 8–16 bit integer or 32 bit float, GRAY/YUV | | Clip to warp. |
 | super | vnode | (required) | Super clip. |
 | vectors | vnode | (required) | A single vector clip. |
-| time | float | 0–100 (100.0) | How far toward the reference frame to warp, in percent. |
+| time | float | 0–100 (100.0) | How much of the motion is compensated, in percent: 100 warps the reference frame all the way to the current one, 0 leaves it as it is and 50 is halfway between the two. |
 
 > **Porting:** the `mode` argument was removed (only the former `mode=0` remains), and so were `fields` and
 > `tff`: vectors between fields of opposite parity already contain the half-line offset, which `fields=True` added a second time.
@@ -460,7 +461,7 @@ core.mvu.FlowInter(vnode clip, vnode super, vnode[] vectors[, float time=50.0, f
 | vectors | vnode[] | (required) | `[mvbw, mvfw]` (e.g. from `AnalyseMany`). |
 | time | float | 0–100 (50.0) | Position of the interpolated frame between the two source frames (50 = midpoint). |
 | ml | float | (100.0) | Mask scale: the motion length that maps to full occlusion masking. Lower = stronger masking. |
-| blend | bint | (True) | Blend occluded regions instead of hard-selecting one direction. |
+| blend | bint | (True) | What to return where the vectors can't be used, at scene changes and the end of the clip: a blend of the two source frames (True) or a copy of the first one (False). |
 
 > **Porting:** the `mvbw`/`mvfw` arguments became `vectors=[mvbw, mvfw]`.
 
@@ -481,7 +482,7 @@ core.mvu.FlowFPS(vnode clip, vnode super, vnode[] vectors[, int num=25, int den=
 | den | int | (1) | Output frame-rate denominator. Must be non-negative. |
 | extramask | bint | (True) | Use a second occlusion-mask pass. `extramask=False` matches the old `mask=1`; `extramask=True` (default) matches `mask=2`. |
 | ml | float | (100.0) | Occlusion mask scale (see `FlowInter`). |
-| blend | bint | (True) | Blend occluded regions. |
+| blend | bint | (True) | Blend the two source frames where the vectors can't be used instead of repeating the first one (see `FlowInter`). |
 
 > **Porting:** the `mask` integer became the boolean `extramask`, and `mvbw`/`mvfw` became
 > `vectors=[mvbw, mvfw]`.
@@ -511,13 +512,16 @@ derived from a vector clip; the output bit depth/format is taken from the vector
 are clamped to 0–1).
 
 * **VectorLengthMask** — brightness proportional to motion-vector magnitude (old `kind=0`).
-* **SADMask** — brightness proportional to per-block SAD (old `kind=1`).
+* **SADMask** — brightness proportional to per-block SAD (old `kind=1`). The SAD includes chroma
+  unless the vectors were analysed with `chroma=False` or on GRAY, and `ml` isn't scaled for it: the same
+  difference in every plane makes the mask 1.5 times as bright with 4:2:0 chroma, 2 times with 4:2:2 or
+  4:4:0 and 3 times with 4:4:4.
 * **OcclusionMask** — brightness proportional to occlusion / divergence of the field (old `kind=2`).
 
 ```py
-core.mvu.VectorLengthMask(vnode vectors[, float ml=100.0, float gamma=1.0, float time=100.0, float scval=0.0, int thscd1=400, float thscd2=51, str prefix="MVUtensils"])
-core.mvu.SADMask(vnode vectors[, ...same...])
-core.mvu.OcclusionMask(vnode vectors[, ...same...])
+core.mvu.VectorLengthMask(vnode vectors[, float ml=100.0, float gamma=1.0, float scval=0.0, int thscd1=400, float thscd2=51, str prefix="MVUtensils"])
+core.mvu.SADMask(vnode vectors[, float ml=100.0, float gamma=1.0, float time=100.0, float scval=0.0, int thscd1=400, float thscd2=51, str prefix="MVUtensils"])
+core.mvu.OcclusionMask(vnode vectors[, ...same as SADMask...])
 ```
 
 | Parameter | Type | Options (Default) | Description |
@@ -525,12 +529,12 @@ core.mvu.OcclusionMask(vnode vectors[, ...same...])
 | vectors | vnode | (required) | Vector clip; its format determines the mask format. |
 | ml | float | (100.0) | Scale: the motion length / SAD that maps to the maximum mask value. Lower = stronger mask. Must be > 0. |
 | gamma | float | (1.0) | Gamma curve applied to the mask. Must be ≥ 0. |
-| time | float | 0–100 (100.0) | Temporal position used when projecting the vector field. |
+| time | float | 0–100 (100.0) | `SADMask` and `OcclusionMask` only: temporal position used when projecting the vector field. |
 | scval | float | (0.0) | The exact value written for frames detected as scene changes. For float you may pass any value (e.g. `inf`/`nan`), which can break the 0–1 guarantee. |
 
 > **Porting:** `Mask(kind=…)` is split into the three named functions, the pointless `clip`
 > argument was removed, and `ysc` became the float `scval`. Output is always a single grayscale
-> plane rather than the original's UV trickery.
+> plane rather than the original's UV trickery. `VectorLengthMask` has no `time`, which `kind=0` ignored.
 
 ## SCDetection
 

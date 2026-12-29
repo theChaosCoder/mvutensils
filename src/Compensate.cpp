@@ -77,19 +77,19 @@ struct CompensateData {
 template<typename PixelType>
 static const VSFrame *VS_CC compensateGetFrame(int n, int activationReason, void *instanceData, [[maybe_unused]] void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) noexcept {
     CompensateData *d = reinterpret_cast<CompensateData *>(instanceData);
-    int nref = n + d->deltaFrame;
+    const int nref = ReferenceFrame(n, d->deltaFrame, d->vi->numFrames);
 
     if (activationReason == arInitial) {
         vsapi->requestFrameFilter(n, d->node, frameCtx);
 
         vsapi->requestFrameFilter(n, d->vectors, frameCtx);
 
-        if (nref < n && nref >= 0)
+        if (nref >= 0 && nref < n)
             vsapi->requestFrameFilter(nref, d->super, frameCtx);
 
         vsapi->requestFrameFilter(n, d->super, frameCtx);
 
-        if (nref >= n && nref < d->vi->numFrames)
+        if (nref >= n)
             vsapi->requestFrameFilter(nref, d->super, frameCtx);
     } else if (activationReason == arAllFramesReady) {
         uint8_t *pDstCur[3] = {};
@@ -129,7 +129,7 @@ static const VSFrame *VS_CC compensateGetFrame(int n, int activationReason, void
             FramePyramid pSrcGOF(src, 1, d->prefix, vsapi, d->superGeometry);
             const auto &pSrcPlanes = pSrcGOF.GetLevel(0).planes;
 
-            if (nref >= 0 && nref < d->vi->numFrames && vectors.IsUsable(d->nSCD1, d->nSCD2)) {
+            if (nref >= 0 && vectors.IsUsable(d->nSCD1, d->nSCD2)) {
                 const VSFrame *ref = vsapi->getFrameFilter(nref, d->super, frameCtx);
                 FramePyramid pRefGOF(ref, 1, d->prefix, vsapi, d->superGeometry);
                 const auto &pRefPlanes = pRefGOF.GetLevel(0).planes;
@@ -142,6 +142,18 @@ static const VSFrame *VS_CC compensateGetFrame(int n, int activationReason, void
                     pDstCur[i] = vsapi->getWritePtr(dst, i);
                     nDstPitches[i] = vsapi->getStride(dst, i);
                 }
+
+                // Where a block is taken from in every plane. The chroma vector is rounded toward zero, as in the search that
+                // measured the SAD with it
+                auto locate = [&](const BlockData &block, int blx[3], int bly[3]) {
+                    const bool compensated = block.vector.sad < thSAD;
+                    const int vx = compensated ? block.vector.x * time256 / 256 : 0;
+                    const int vy = compensated ? block.vector.y * time256 / 256 : 0;
+                    blx[0] = block.x * nPel + vx;
+                    bly[0] = block.y * nPel + vy;
+                    blx[1] = blx[2] = ((block.x * nPel) >> xSubUV) + ((vx + (vx < 0) * ((1 << xSubUV) - 1)) >> xSubUV);
+                    bly[1] = bly[2] = ((block.y * nPel) >> ySubUV) + ((vy + (vy < 0) * ((1 << ySubUV) - 1)) >> ySubUV);
+                };
 
                 if (nOverlapX[0] == 0 && nOverlapY[0] == 0) {
                     // The vector grid covers the block-aligned frame (its own blksize, which needn't be the super's), so the
@@ -159,19 +171,9 @@ static const VSFrame *VS_CC compensateGetFrame(int n, int activationReason, void
                             const BlockData block = vectors.GetBlock(bx, by);
 
                             int blx[3], bly[3];
-
-                            if (block.vector.sad < thSAD) {
-                                blx[0] = block.x * nPel + block.vector.x * time256 / 256;
-                                bly[0] = block.y * nPel + block.vector.y * time256 / 256;
-                            } else {
-                                blx[0] = bx * nBlkSizeX[0] * nPel;
-                                bly[0] = by * nBlkSizeY[0] * nPel;
-                            }
+                            locate(block, blx, bly);
 
                             const auto &pPlanes = (block.vector.sad < thSAD) ? pRefPlanes : pSrcPlanes;
-
-                            blx[1] = blx[2] = blx[0] >> xSubUV;
-                            bly[1] = bly[2] = bly[0] >> ySubUV;
 
                             for (int plane = 0; plane < num_planes; plane++) {
                                 const int validW = std::min(nBlkSizeX[plane], frameWidth[plane] - bx * nBlkSizeX[plane]);
@@ -200,8 +202,6 @@ static const VSFrame *VS_CC compensateGetFrame(int n, int activationReason, void
                     }
 
                     for (int by = 0; by < nBlkY; by++) {
-                        int wby = (by == 0) ? 0 : (by == nBlkY - 1) ? 6 : 3;
-                        int wbx = 0;
                         int xx[3] = { 0 };
 
                         // Clear the non-overlapping region for this block row
@@ -212,33 +212,21 @@ static const VSFrame *VS_CC compensateGetFrame(int n, int activationReason, void
                         }
 
                         for (int bx = 0; bx < nBlkX; bx++) {
-                            wbx = bx == nBlkX - 1 ? 2 : wbx;
-                            const int16_t *winOver[3] = { d->OverWins.GetWindow(wby + wbx) };
+                            const int16_t *winOver[3] = { d->OverWins.GetWindow(bx, by, nBlkX, nBlkY) };
                             if (chroma)
-                                winOver[1] = winOver[2] = d->OverWinsUV.GetWindow(wby + wbx);
+                                winOver[1] = winOver[2] = d->OverWinsUV.GetWindow(bx, by, nBlkX, nBlkY);
 
                             const BlockData block = vectors.GetBlock(bx, by);
 
                             int blx[3], bly[3];
-
-                            if (block.vector.sad < thSAD) {
-                                blx[0] = block.x * nPel + block.vector.x * time256 / 256;
-                                bly[0] = block.y * nPel + block.vector.y * time256 / 256;
-                            } else {
-                                blx[0] = bx * (nBlkSizeX[0] - nOverlapX[0]) * nPel;
-                                bly[0] = by * (nBlkSizeY[0] - nOverlapY[0]) * nPel;
-                            }
+                            locate(block, blx, bly);
 
                             const auto &pPlanes = (block.vector.sad < thSAD) ? pRefPlanes : pSrcPlanes;
-
-                            blx[1] = blx[2] = blx[0] >> xSubUV;
-                            bly[1] = bly[2] = bly[0] >> ySubUV;
 
                             for (int plane = 0; plane < num_planes; plane++) {
                                 d->OVERS[plane](DstTemp[plane] + xx[plane] * (std::is_integral_v<PixelType> ? 2 : 1), dstTempPitch[plane], pPlanes[plane].GetPointer<PixelType>(blx[plane], bly[plane]), pPlanes[plane].nPitch, winOver[plane], nBlkSizeX[plane]);
                                 xx[plane] += (nBlkSizeX[plane] - nOverlapX[plane]) * sizeof(PixelType);
                             }
-                            wbx = 1;
                         }
 
                         // Output the finalized rows (non-overlapping portion)

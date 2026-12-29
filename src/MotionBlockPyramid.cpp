@@ -380,7 +380,7 @@ static int Median(int a, int b, int c) {
     return std::max(std::min(a, b), std::min(std::max(a, b), c));
 }
 
-void MotionBlockLevel::Initialize(int _nBlkX, int _nBlkY, int _nBlkSizeX, int _nBlkSizeY, int nPel_, int _nLevel, bool smallestPlane_, bool chroma_, int _nOverlapX, int _nOverlapY, int _xRatioUV, int _yRatioUV, int bitsPerSample) noexcept {
+void MotionBlockLevel::Initialize(int _nBlkX, int _nBlkY, int _nBlkSizeX, int _nBlkSizeY, int nPel_, int _nLevel, bool smallestPlane_, bool chroma_, int _nOverlapX, int _nOverlapY, int _xRatioUV, int _yRatioUV) noexcept {
     nPel = nPel_;
     nLogPel = ilog2(nPel);
     nLogScale = _nLevel;
@@ -407,8 +407,8 @@ void MotionBlockLevel::Initialize(int _nBlkX, int _nBlkY, int _nBlkSizeX, int _n
 
     vectors.resize(nBlkCount);
 
-    // float SAD is mapped to the 16-bit scale
-    verybigSAD = (int64_t)nBlkSizeX * nBlkSizeY * (static_cast<int64_t>(1) << std::min(16, bitsPerSample));
+    // larger than any cost, which includes chroma and the motion penalty; halved so that adding to it can't overflow
+    verybigSAD = std::numeric_limits<int64_t>::max() / 2;
 }
 
 MotionBlockLevel::~MotionBlockLevel() {
@@ -1080,7 +1080,7 @@ template <int nLogPel, typename PixelType>
 void MotionBlockLevel::DoRecalculateMVs(const FramePyramidLevel &pSrcFrame, const FramePyramidLevel &pRefFrame,
     int nBlkSizeX_, int nBlkSizeY_, int nOverlapX_, int nOverlapY_, bool chroma_,
     SearchType st, int stp, int64_t lambda, int pnew,
-    int64_t thSAD, bool smooth, bool meander, bool useSatd) {
+    int64_t thSAD, bool smooth, bool useSatd) {
 
     penaltyNew = pnew;
 
@@ -1125,6 +1125,9 @@ void MotionBlockLevel::DoRecalculateMVs(const FramePyramidLevel &pSrcFrame, cons
     nBlkY = (nHeight_B - nOverlapY) / (nBlkSizeY - nOverlapY);
     nBlkCount = nBlkX * nBlkY;
 
+    if (nBlkX < 1 || nBlkY < 1)
+        throw MotionBlockPyramidError("the frame is too small to hold a single block at this block size and overlap");
+
     if (nWidth_B > pSrcFrame.planes[0].nWidth || nHeight_B > pSrcFrame.planes[0].nHeight)
         throw MotionBlockPyramidError("The chosen block size has no multiple that will process the entire frame without exceeding the super clip padding, derive a new suitable super clip and try again");
 
@@ -1146,11 +1149,8 @@ void MotionBlockLevel::DoRecalculateMVs(const FramePyramidLevel &pSrcFrame, cons
     const SADFunction sadInPlace = useSatd ? SAD : selectSADFunctionAnySource(nBlkSizeX, nBlkSizeY, sizeof(PixelType) * 8);
     const SADFunction sadInPlaceChroma = chroma ? selectSADFunctionAnySource(nBlkSizeX / xRatioUV, nBlkSizeY / yRatioUV, sizeof(PixelType) * 8) : nullptr;
 
-    x[0] = pSrcFrame.planes[0].nHPadding;
     y[0] = pSrcFrame.planes[0].nVPadding;
     if (chroma) {
-        x[1] = pSrcFrame.planes[1].nHPadding;
-        x[2] = pSrcFrame.planes[2].nHPadding;
         y[1] = pSrcFrame.planes[1].nVPadding;
         y[2] = pSrcFrame.planes[2].nVPadding;
     }
@@ -1168,25 +1168,12 @@ void MotionBlockLevel::DoRecalculateMVs(const FramePyramidLevel &pSrcFrame, cons
 
     // Functions using float must not be used here
     for (int blky = 0; blky < nBlkY; blky++) {
-        int blkScanDir = (blky % 2 == 0 || !meander) ? 1 : -1;
-        // meander (alternate) scan blocks (even row left to right, odd row right to left)
-        int blkxStart = (blky % 2 == 0 || !meander) ? 0 : nBlkX - 1;
-        if (blkScanDir == 1) { // start with leftmost block
-            x[0] = pSrcFrame.planes[0].nHPadding;
-            if (chroma) {
-                x[1] = pSrcFrame.planes[1].nHPadding;
-                x[2] = pSrcFrame.planes[2].nHPadding;
-            }
-        } else { // start with rightmost block, but it is already set at prev row
-            x[0] = pSrcFrame.planes[0].nHPadding + (nBlkSizeX - nOverlapX) * (nBlkX - 1);
-            if (chroma) {
-                x[1] = pSrcFrame.planes[1].nHPadding + ((nBlkSizeX - nOverlapX) / xRatioUV) * (nBlkX - 1);
-                x[2] = pSrcFrame.planes[2].nHPadding + ((nBlkSizeX - nOverlapX) / xRatioUV) * (nBlkX - 1);
-            }
+        x[0] = pSrcFrame.planes[0].nHPadding;
+        if (chroma) {
+            x[1] = pSrcFrame.planes[1].nHPadding;
+            x[2] = pSrcFrame.planes[2].nHPadding;
         }
-        for (int iblkx = 0; iblkx < nBlkX; iblkx++) {
-            int blkx = blkxStart + iblkx * blkScanDir;
-
+        for (int blkx = 0; blkx < nBlkX; blkx++) {
             const uint8_t *pRealSrc[3] = {};
             pRealSrc[0] = pSrcFrame.planes[0].GetAbsolutePointerPel1<PixelType>(x[0], y[0]);
             if (chroma) {
@@ -1312,12 +1299,10 @@ void MotionBlockLevel::DoRecalculateMVs(const FramePyramidLevel &pSrcFrame, cons
             /* write the results */
             pBlkData[blkx] = bestMV;
 
-            if (iblkx < nBlkX - 1) {
-                x[0] += (nBlkSizeX - nOverlapX) * blkScanDir;
-                if (chroma) {
-                    x[1] += ((nBlkSizeX - nOverlapX) >> nLogxRatioUV) * blkScanDir;
-                    x[2] += ((nBlkSizeX - nOverlapX) >> nLogxRatioUV) * blkScanDir;
-                }
+            x[0] += nBlkSizeX - nOverlapX;
+            if (chroma) {
+                x[1] += (nBlkSizeX - nOverlapX) >> nLogxRatioUV;
+                x[2] += (nBlkSizeX - nOverlapX) >> nLogxRatioUV;
             }
         }
         pBlkData += nBlkX;
@@ -1333,32 +1318,32 @@ void MotionBlockLevel::DoRecalculateMVs(const FramePyramidLevel &pSrcFrame, cons
 void MotionBlockLevel::RecalculateMVs(const FramePyramidLevel &pSrcFrame, const FramePyramidLevel &pRefFrame,
     int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, bool chroma,
     SearchType st, int stp, int64_t lambda, int pnew,
-    int64_t thSAD, bool useSatd, bool smooth, bool meander, int bytesPerSample) {
+    int64_t thSAD, bool useSatd, bool smooth, int bytesPerSample) {
 
     // The search runs at the super clip's pel, not the old vectors' (which DoRecalculateMVs rescales)
     const int nLogPel = ilog2(pSrcFrame.planes[0].nPel);
 
     if (bytesPerSample == 1) {
         if (nLogPel == 0)
-            DoRecalculateMVs<0, uint8_t>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, meander, useSatd);
+            DoRecalculateMVs<0, uint8_t>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, useSatd);
         else if (nLogPel == 1)
-            DoRecalculateMVs<1, uint8_t>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, meander, useSatd);
+            DoRecalculateMVs<1, uint8_t>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, useSatd);
         else
-            DoRecalculateMVs<2, uint8_t>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, meander, useSatd);
+            DoRecalculateMVs<2, uint8_t>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, useSatd);
     } else if (bytesPerSample == 2) {
         if (nLogPel == 0)
-            DoRecalculateMVs<0, uint16_t>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, meander, useSatd);
+            DoRecalculateMVs<0, uint16_t>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, useSatd);
         else if (nLogPel == 1)
-            DoRecalculateMVs<1, uint16_t>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, meander, useSatd);
+            DoRecalculateMVs<1, uint16_t>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, useSatd);
         else
-            DoRecalculateMVs<2, uint16_t>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, meander, useSatd);
+            DoRecalculateMVs<2, uint16_t>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, useSatd);
     } else {
         if (nLogPel == 0)
-            DoRecalculateMVs<0, float>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, meander, useSatd);
+            DoRecalculateMVs<0, float>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, useSatd);
         else if (nLogPel == 1)
-            DoRecalculateMVs<1, float>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, meander, useSatd);
+            DoRecalculateMVs<1, float>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, useSatd);
         else
-            DoRecalculateMVs<2, float>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, meander, useSatd);
+            DoRecalculateMVs<2, float>(pSrcFrame, pRefFrame, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma, st, stp, lambda, pnew, thSAD, smooth, useSatd);
     }
 }
 
@@ -1430,7 +1415,7 @@ MotionBlockPyramid::MotionBlockPyramid(const FramePyramid &src, int nBlkSizeX, i
         int nBlkXCurrent = ((nWidth_B >> i) - nOverlapX) / (nBlkSizeX - nOverlapX);
         int nBlkYCurrent = ((nHeight_B >> i) - nOverlapY) / (nBlkSizeY - nOverlapY);
 
-        pyramidLevels[i].Initialize(nBlkXCurrent, nBlkYCurrent, nBlkSizeX, nBlkSizeY, (i == 0) ? nPel : 1, i, smallestPlane, chroma, nOverlapX, nOverlapY, xRatioUV, yRatioUV, bitsPerSample);
+        pyramidLevels[i].Initialize(nBlkXCurrent, nBlkYCurrent, nBlkSizeX, nBlkSizeY, (i == 0) ? nPel : 1, i, smallestPlane, chroma, nOverlapX, nOverlapY, xRatioUV, yRatioUV);
     }
 
     state = State::ReadyForSearch;
@@ -1472,7 +1457,14 @@ void MotionBlockPyramid::LoadFrameData(const VSFrame *srcFrame, bool loadVectors
     if (xRatioUV < 1 || yRatioUV < 1 || xRatioUV > 2 || yRatioUV > 2 || nRealWidth > nWidth || nRealHeight > nHeight || nVPadding < 0 || nHPadding < 0
         || nRealHeight < 1 || nRealWidth < 1 || nBlkSizeX < 2 || nBlkSizeY < 2 || nOverlapX < 0 || nOverlapY < 0
         || nOverlapX > nBlkSizeX / 2 || nOverlapY > nBlkSizeY / 2 || nLevelCount < 1 || (nPel != 1 && nPel != 2 && nPel != 4)
-        || bitsPerSample < 8 || (bitsPerSample > 16 && bitsPerSample != 32) || nBlkX < 1 || nBlkY < 1)
+        || bitsPerSample < 8 || (bitsPerSample > 16 && bitsPerSample != 32) || nBlkX < 1 || nBlkY < 1
+        || nDeltaFrame == std::numeric_limits<int>::min()) // can't be negated
+        return;
+
+    // The consumers rely on the blocks covering the picture and staying inside the padded one
+    const int64_t gridWidth = static_cast<int64_t>(nBlkX) * (nBlkSizeX - nOverlapX) + nOverlapX;
+    const int64_t gridHeight = static_cast<int64_t>(nBlkY) * (nBlkSizeY - nOverlapY) + nOverlapY;
+    if (gridWidth < nRealWidth || gridWidth > nWidth || gridHeight < nRealHeight || gridHeight > nHeight)
         return;
 
     if (loadVectors) {
@@ -1488,7 +1480,7 @@ void MotionBlockPyramid::LoadFrameData(const VSFrame *srcFrame, bool loadVectors
         }
 
         pyramidLevels.resize(1);
-        pyramidLevels[0].Initialize(nBlkX, nBlkY, nBlkSizeX, nBlkSizeY, nPel, 0, true, chroma, nOverlapX, nOverlapY, xRatioUV, yRatioUV, bitsPerSample);
+        pyramidLevels[0].Initialize(nBlkX, nBlkY, nBlkSizeX, nBlkSizeY, nPel, 0, true, chroma, nOverlapX, nOverlapY, xRatioUV, yRatioUV);
 
         const int64_t *vectData = vsapi->mapGetIntArray(props, vectorsProp.c_str(), nullptr);
         const int64_t *sadData = vsapi->mapGetIntArray(props, sadProp.c_str(), nullptr);
@@ -1576,9 +1568,11 @@ MotionBlockPyramid::MotionBlockPyramid(VSNode *node, const std::string &prefix, 
     char errorMsg[ERROR_SIZE] = {};
     const VSFrame *srcFrame = vsapi->getFrame(0, node, errorMsg, ERROR_SIZE);
     if (!srcFrame)
-        throw std::runtime_error("Failed to retrieve first frame from super clip. Error message: " + std::string(errorMsg));
+        throw std::runtime_error("Failed to retrieve first frame from vector clip. Error message: " + std::string(errorMsg));
     try {
         LoadFrameData(srcFrame, false, prefix, vsapi);
+        if (state == State::Invalid)
+            throw MotionBlockPyramidError("the clip has no valid motion vectors, it must come from Analyse or Recalculate with the same prefix");
     } catch (...) {
         vsapi->freeFrame(sourceFrame); // see the note above; LoadFrameData took ownership of srcFrame
         throw;
@@ -1603,7 +1597,7 @@ void MotionBlockPyramid::SearchMVs(const FramePyramid &pSrcGOF, const FramePyram
         throw MotionBlockPyramidError("The two reference frames don't have the same format");
 
     if (!IsCompatibleWithAnalysis(pSrcGOF) || !IsCompatibleWithAnalysis(pRefGOF))
-        throw MotionBlockPyramidError("Incompatible frame format for motion vector search, bitdepth must match");
+        throw MotionBlockPyramidError("Incompatible frame format for motion vector search, dimensions, subsampling, padding and pel must match");
 
     // IsCompatible doesn't compare level counts and GetLevel only asserts, so a spliced super clip could index past them
     if (pSrcGOF.nLevels < nLevelCount || pRefGOF.nLevels < nLevelCount)
@@ -1651,10 +1645,10 @@ void MotionBlockPyramid::SearchMVs(const FramePyramid &pSrcGOF, const FramePyram
 void MotionBlockPyramid::RecalculateMVs(const FramePyramid &pSrcGOF, const FramePyramid &pRefGOF,
     int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, bool chroma,
     SearchType searchType, int nSearchParam, int64_t nLambda, int pnew,
-    int64_t thSAD, bool useSatd, bool smooth, bool meander, int deltaFrame) {
+    int64_t thSAD, bool useSatd, bool smooth, int deltaFrame) {
 
     if (!IsCompatibleForRecalc(pSrcGOF) || !IsCompatibleForRecalc(pRefGOF))
-        throw MotionBlockPyramidError("Incompatible frame format for motion vector recalculation, bitdepth must match");
+        throw MotionBlockPyramidError("Incompatible frame format for motion vector recalculation, bit depth and dimensions must match");
 
     if (!pSrcGOF.IsCompatible(pRefGOF))
         throw MotionBlockPyramidError("The two reference frames don't have the same format");
@@ -1667,7 +1661,7 @@ void MotionBlockPyramid::RecalculateMVs(const FramePyramid &pSrcGOF, const Frame
         // stop once the new grid is known instead of searching from made-up zero vectors
         pyramidLevels.resize(1);
         pyramidLevels[0].Initialize(this->nBlkX, this->nBlkY, this->nBlkSizeX, this->nBlkSizeY, this->nPel, 0,
-            true, this->chroma, this->nOverlapX, this->nOverlapY, this->xRatioUV, this->yRatioUV, this->bitsPerSample);
+            true, this->chroma, this->nOverlapX, this->nOverlapY, this->xRatioUV, this->yRatioUV);
         pyramidLevels[0].vectors.clear();
     }
 
@@ -1676,7 +1670,7 @@ void MotionBlockPyramid::RecalculateMVs(const FramePyramid &pSrcGOF, const Frame
     pyramidLevels[0].RecalculateMVs(pSrcGOF.GetLevel(0), pRefGOF.GetLevel(0),
         nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, chroma,
         searchType, nSearchParam, nLambda, pnew,
-        thSAD, useSatd, smooth, meander, bytesPerSample);
+        thSAD, useSatd, smooth, bytesPerSample);
 
     // Update from level 0 plane properties afterwards for proper export
     this->nBlkSizeX = pyramidLevels[0].nBlkSizeX;
@@ -1743,6 +1737,9 @@ void MotionBlockPyramid::ExportFrameData(VSFrame *dst, const std::string &prefix
             tmp[i] = source[i].sad;
 
         vsapi->mapSetIntArray(props, (prefix + "AnalysisSAD").c_str(), tmp.data(), static_cast<int>(tmp.size()));
+    } else { // the super clip may be a vector clip itself and carry the vectors of another analysis
+        vsapi->mapDeleteKey(props, (prefix + "AnalysisVectors").c_str());
+        vsapi->mapDeleteKey(props, (prefix + "AnalysisSAD").c_str());
     }
 }
 
@@ -1806,7 +1803,7 @@ bool MotionBlockPyramid::IsCompatibleWithAnalysis(const FramePyramid &other) con
     // Consumers take the chroma grid from the super clip, block size and overlap divided by its subsampling, also for
     // vectors analysed on luma only (whose overlap was only checked against their own, possibly GRAY or 4:4:4, format).
     // A deliberate limitation: such vectors are rejected even by a consumer that only processes luma.
-    if (other.chroma && (nOverlapX % other.xRatioUV || nOverlapY % other.yRatioUV))
+    if (other.chroma && (nBlkSizeX % other.xRatioUV || nBlkSizeY % other.yRatioUV || nOverlapX % other.xRatioUV || nOverlapY % other.yRatioUV))
         return false;
 
     if (nHPadding != other.nHPad[0] || nVPadding != other.nVPad[0])
@@ -1819,10 +1816,7 @@ bool MotionBlockPyramid::IsCompatibleWithAnalysis(const FramePyramid &other) con
 }
 
 bool MotionBlockPyramid::IsCompatibleForRecalc(const FramePyramid &other) const noexcept {
-    if (bitsPerSample != other.bitsPerSample)
-        return false;
-
-    return true;
+    return bitsPerSample == other.bitsPerSample && nRealWidth == other.nRealWidth[0] && nRealHeight == other.nRealHeight[0];
 }
 
 //////////////////////////
@@ -1932,6 +1926,8 @@ std::unique_ptr<BlockMask<PixelType>> MotionBlockPyramid::MakeVectorOcclusionMas
     int maxVal = force8bitRange ? 255 : PixelMaxValue<PixelType>(bitsPerSample);
     MaskPitch /= sizeof(PixelType);
 
+    // An occlusion covers the more blocks the larger it is, to the left and above for backward vectors and, mirrored, to the
+    // right and below for forward ones
     for (int by = 0; by < nBlkY; by++) {
         for (int bx = 0; bx < nBlkX; bx++) {
             const BlockData block = GetBlock(bx, by);
@@ -1943,7 +1939,7 @@ std::unique_ptr<BlockMask<PixelType>> MotionBlockPyramid::MakeVectorOcclusionMas
                 if (vx1 < vx) {
                     int occlusion = vx - vx1;
                     int minb = isBackward ? std::max(0, bx + 1 - occlusion * time4096X / 4096) : bx;
-                    int maxb = isBackward ? bx + 1 : std::min(bx + 1 - occlusion * time4096X / 4096, nBlkX - 1);
+                    int maxb = isBackward ? bx + 1 : std::min(bx + occlusion * time4096X / 4096, nBlkX - 1);
                     for (int bxi = minb; bxi <= maxb; bxi++)
                         ByteOccMask<PixelType>(Mask[bxi + by * MaskPitch], occlusion, occnormX, fGamma, maxVal);
                 }
@@ -1954,7 +1950,7 @@ std::unique_ptr<BlockMask<PixelType>> MotionBlockPyramid::MakeVectorOcclusionMas
                 if (vy1 < vy) {
                     int occlusion = vy - vy1;
                     int minb = isBackward ? std::max(0, by + 1 - occlusion * time4096Y / 4096) : by;
-                    int maxb = isBackward ? by + 1 : std::min(by + 1 - occlusion * time4096Y / 4096, nBlkY - 1);
+                    int maxb = isBackward ? by + 1 : std::min(by + occlusion * time4096Y / 4096, nBlkY - 1);
                     for (int byi = minb; byi <= maxb; byi++)
                         ByteOccMask<PixelType>(Mask[bx + byi * MaskPitch], occlusion, occnormY, fGamma, maxVal);
                 }

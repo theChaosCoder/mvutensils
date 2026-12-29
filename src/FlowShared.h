@@ -134,6 +134,14 @@ static void Blend(uint8_t *MVU_RESTRICT pdst, const uint8_t *MVU_RESTRICT psrc, 
     }
 }
 
+// A share of a vector, given in 1/256 of a sub-pel step, rounded to the nearest step. At a tie, where every odd motion ends
+// up halfway between two frames, the forward and the backward share are both rounded toward zero, so they miss in opposite
+// directions and cancel out in the blend. Rounding down, or ties up, would miss to the same side whatever the motion is and
+// shift the picture
+static MVU_FORCE_INLINE int RoundShare(int v) noexcept {
+    return (v + 127 + (v < 0)) >> 8;
+}
+
 // Loop-level hoisting accessor mirroring the AVX-512 gather. Copying the plane fields into locals once
 // (rather than re-reading them through PyramidPlane::GetPointer every pixel) is what lets the compiler
 // keep them in registers and auto-vectorize the inner loops -- a branchless GetPointer alone does NOT,
@@ -181,10 +189,10 @@ static void FlowInter_scalar(
         const PixelType *prefB0Ptr = reinterpret_cast<const PixelType *>(prefB.GetPointer<PixelType>(dstX << nPelLog, yBase));
         for (int w = 0; w < width; w++) {
             int xBase = (w + dstX) << nPelLog;
-            int vxF = ((static_cast<int>(VXFullF[w]) - (1 << 15)) * time256) >> 8;
-            int vyF = ((static_cast<int>(VYFullF[w]) - (1 << 15)) * time256) >> 8;
-            int vxB = ((static_cast<int>(VXFullB[w]) - (1 << 15)) * (256 - time256)) >> 8;
-            int vyB = ((static_cast<int>(VYFullB[w]) - (1 << 15)) * (256 - time256)) >> 8;
+            int vxF = RoundShare((static_cast<int>(VXFullF[w]) - (1 << 15)) * time256);
+            int vyF = RoundShare((static_cast<int>(VYFullF[w]) - (1 << 15)) * time256);
+            int vxB = RoundShare((static_cast<int>(VXFullB[w]) - (1 << 15)) * (256 - time256));
+            int vyB = RoundShare((static_cast<int>(VYFullB[w]) - (1 << 15)) * (256 - time256));
             // Hoisted branchless loads (see PlaneGather) so this loop auto-vectorizes.
             // Integer path: exact original fixed-point blend ((x+256)>>8 rounding, final -1) via ShiftDivide.
             // Float path: same structure with /256 and no integer-rounding bias / -1 (ShiftDivide handles both).
@@ -237,14 +245,14 @@ static void FlowInterExtra_scalar(
         int yBase = (h + dstY) << nPelLog;
         for (int w = 0; w < width; w++) {
             int xBase = (w + dstX) << nPelLog;
-            int vxF = ((static_cast<int>(VXFullF[w]) - (1 << 15)) * time256) >> 8;
-            int vyF = ((static_cast<int>(VYFullF[w]) - (1 << 15)) * time256) >> 8;
-            int vxFF = ((static_cast<int>(VXFullFF[w]) - (1 << 15)) * time256) >> 8;
-            int vyFF = ((static_cast<int>(VYFullFF[w]) - (1 << 15)) * time256) >> 8;
-            int vxB = ((static_cast<int>(VXFullB[w]) - (1 << 15)) * (256 - time256)) >> 8;
-            int vyB = ((static_cast<int>(VYFullB[w]) - (1 << 15)) * (256 - time256)) >> 8;
-            int vxBB = ((static_cast<int>(VXFullBB[w]) - (1 << 15)) * (256 - time256)) >> 8;
-            int vyBB = ((static_cast<int>(VYFullBB[w]) - (1 << 15)) * (256 - time256)) >> 8;
+            int vxF = RoundShare((static_cast<int>(VXFullF[w]) - (1 << 15)) * time256);
+            int vyF = RoundShare((static_cast<int>(VYFullF[w]) - (1 << 15)) * time256);
+            int vxFF = RoundShare((static_cast<int>(VXFullFF[w]) - (1 << 15)) * time256);
+            int vyFF = RoundShare((static_cast<int>(VYFullFF[w]) - (1 << 15)) * time256);
+            int vxB = RoundShare((static_cast<int>(VXFullB[w]) - (1 << 15)) * (256 - time256));
+            int vyB = RoundShare((static_cast<int>(VYFullB[w]) - (1 << 15)) * (256 - time256));
+            int vxBB = RoundShare((static_cast<int>(VXFullBB[w]) - (1 << 15)) * (256 - time256));
+            int vyBB = RoundShare((static_cast<int>(VYFullBB[w]) - (1 << 15)) * (256 - time256));
             // Hoisted branchless loads (see PlaneGather) so this loop auto-vectorizes.
             using Acc = std::conditional_t<std::is_integral_v<PixelType>, int, float>;
             Acc dstF = gF(vxF + xBase, vyF + yBase);
@@ -298,8 +306,8 @@ static void FlowFetch_scalar(
         int yBase = (h + dstY) << nPelLog;
         for (int w = 0; w < width; w++) {
             int xBase = (w + dstX) << nPelLog;
-            int vx = ((static_cast<int>(VXFull[w]) - (1 << 15)) * time256 + 128) >> 8;
-            int vy = ((static_cast<int>(VYFull[w]) - (1 << 15)) * time256 + 128) >> 8;
+            int vx = RoundShare((static_cast<int>(VXFull[w]) - (1 << 15)) * time256);
+            int vy = RoundShare((static_cast<int>(VYFull[w]) - (1 << 15)) * time256);
             pdst[w] = *reinterpret_cast<const PixelType *>(pref.GetPointer<PixelType>(xBase + vx, yBase + vy));
         }
         pdst += dst_pitch;

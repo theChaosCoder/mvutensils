@@ -68,36 +68,35 @@ template<typename PixelType>
 static const VSFrame *VS_CC flowinterGetFrame(int n, int activationReason, void *instanceData, [[maybe_unused]] void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) noexcept {
     FlowInterData *d = reinterpret_cast<FlowInterData *>(instanceData);
 
-    if (activationReason == arInitial) {
-        int off = -d->deltaFrame;
+    // The frame on the other side of the new one, -1 past the end of the clip, where blending takes the last frame
+    const int nref = ReferenceFrame(n, -d->deltaFrame, d->vi->numFrames);
+    const int nblend = nref >= 0 ? nref : d->vi->numFrames - 1;
 
-        if (n + off < d->vi->numFrames) {
+    if (activationReason == arInitial) {
+        if (nref >= 0) {
             vsapi->requestFrameFilter(n, d->mvfw, frameCtx);
-            vsapi->requestFrameFilter(n + off, d->mvfw, frameCtx);
+            vsapi->requestFrameFilter(nref, d->mvfw, frameCtx);
 
             vsapi->requestFrameFilter(n, d->mvbw, frameCtx);
-            vsapi->requestFrameFilter(n + off, d->mvbw, frameCtx);
+            vsapi->requestFrameFilter(nref, d->mvbw, frameCtx);
 
             vsapi->requestFrameFilter(n, d->super, frameCtx);
-            vsapi->requestFrameFilter(n + off, d->super, frameCtx);
+            vsapi->requestFrameFilter(nref, d->super, frameCtx);
         }
 
         vsapi->requestFrameFilter(n, d->node, frameCtx);
-        vsapi->requestFrameFilter(std::min(n + off, d->vi->numFrames - 1), d->node, frameCtx);
+        if (d->blend)
+            vsapi->requestFrameFilter(nblend, d->node, frameCtx);
     } else if (activationReason == arAllFramesReady) {
         VSFrame *dst = nullptr;
 
         try {
-            int off = -d->deltaFrame;
-
-            bool vectorsLoadFrame = (n + off < d->vi->numFrames);
-
-            MotionBlockPyramid vectorsF(vectorsLoadFrame ? vsapi->getFrameFilter(n + off, d->mvfw, frameCtx) : nullptr, 1, d->prefix, vsapi, d->mvfwGeometry);
-            MotionBlockPyramid vectorsB(vectorsLoadFrame ? vsapi->getFrameFilter(n, d->mvbw, frameCtx) : nullptr, 1, d->prefix, vsapi, d->mvbwGeometry);
+            MotionBlockPyramid vectorsF(nref >= 0 ? vsapi->getFrameFilter(nref, d->mvfw, frameCtx) : nullptr, 1, d->prefix, vsapi, d->mvfwGeometry);
+            MotionBlockPyramid vectorsB(nref >= 0 ? vsapi->getFrameFilter(n, d->mvbw, frameCtx) : nullptr, 1, d->prefix, vsapi, d->mvbwGeometry);
 
             if (vectorsB.IsUsable(d->thscd1, d->thscd2) && vectorsF.IsUsable(d->thscd1, d->thscd2)) {
                 FramePyramid src(vsapi->getFrameFilter(n, d->super, frameCtx), 1, d->prefix, vsapi, d->superGeometry);
-                FramePyramid ref(vsapi->getFrameFilter(n + off, d->super, frameCtx), 1, d->prefix, vsapi, d->superGeometry);
+                FramePyramid ref(vsapi->getFrameFilter(nref, d->super, frameCtx), 1, d->prefix, vsapi, d->superGeometry);
                 const VSFrame *dstPropSrc = vsapi->getFrameFilter(n, d->node, frameCtx);
                 dst = vsapi->newVideoFrame(&d->vi->format, d->vi->width, d->vi->height, dstPropSrc, core);
                 vsapi->freeFrame(dstPropSrc);
@@ -119,7 +118,7 @@ static const VSFrame *VS_CC flowinterGetFrame(int n, int activationReason, void 
                 auto bufSmallBY = MaskResizer::MakeBufferPair(SmallB->VYSmallY, SmallB->pitchVSmallY, dstTileYB.get());
 
                 MotionBlockPyramid vectorsFF(vsapi->getFrameFilter(n, d->mvfw, frameCtx), 1, d->prefix, vsapi, d->mvfwGeometry);
-                MotionBlockPyramid vectorsBB(vsapi->getFrameFilter(n + off, d->mvbw, frameCtx), 1, d->prefix, vsapi, d->mvbwGeometry);
+                MotionBlockPyramid vectorsBB(vsapi->getFrameFilter(nref, d->mvbw, frameCtx), 1, d->prefix, vsapi, d->mvbwGeometry);
 
                 if (vectorsBB.IsUsable(d->thscd1, d->thscd2) && vectorsFF.IsUsable(d->thscd1, d->thscd2)) {
                     // get vector mask from extra frames
@@ -229,7 +228,7 @@ static const VSFrame *VS_CC flowinterGetFrame(int n, int activationReason, void 
             } else {
                 if (d->blend) {
                     const VSFrame *src = vsapi->getFrameFilter(n, d->node, frameCtx);
-                    const VSFrame *ref = vsapi->getFrameFilter(std::min(n + off, d->vi->numFrames - 1), d->node, frameCtx);
+                    const VSFrame *ref = vsapi->getFrameFilter(nblend, d->node, frameCtx);
                     VSFrame *dst = vsapi->newVideoFrame(&d->vi->format, d->vi->width, d->vi->height, src, core);
 
                     for (int plane = 0; plane < d->vi->format.numPlanes; plane++)

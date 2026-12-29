@@ -197,7 +197,7 @@ private:
     void DoRecalculateMVs(const FramePyramidLevel &pSrcFrame, const FramePyramidLevel &pRefFrame,
         int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, bool chroma,
         SearchType st, int stp, int64_t lambda, int pnew,
-        int64_t thSAD, bool smooth, bool meander, bool useSatd);
+        int64_t thSAD, bool smooth, bool useSatd);
 
     template <int nLogPel, typename PixelType>
     void DoSearchMVs(const FramePyramidLevel &pSrcFrame, const FramePyramidLevel &pRefFrame,
@@ -220,14 +220,14 @@ public:
     void RecalculateMVs(const FramePyramidLevel &pSrcFrame, const FramePyramidLevel &pRefFrame,
         int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, bool chroma,
         SearchType st, int stp, int64_t lambda, int pnew,
-        int64_t thSAD, bool useSatd, bool smooth, bool meander, int bytesPerSample);
+        int64_t thSAD, bool useSatd, bool smooth, int bytesPerSample);
 
     void EstimateGlobalMVDoubled(VECTOR &globalMVec) const noexcept;
     void InterpolatePredictorsFromParent(const MotionBlockLevel &parentLevel) noexcept;
 
     bool IsSceneChange(int64_t nTh1, float nTh2) const noexcept;
 
-    void Initialize(int _nBlkX, int _nBlkY, int _nBlkSizeX, int _nBlkSizeY, int _nPel, int _nLevel, bool smallestPlane, bool chroma, int _nOverlapX, int _nOverlapY, int _xRatioUV, int _yRatioUV, int bitsPerSample) noexcept;
+    void Initialize(int _nBlkX, int _nBlkY, int _nBlkSizeX, int _nBlkSizeY, int _nPel, int _nLevel, bool smallestPlane, bool chroma, int _nOverlapX, int _nOverlapY, int _xRatioUV, int _yRatioUV) noexcept;
 
     ~MotionBlockLevel();
 };
@@ -315,7 +315,7 @@ public:
     void RecalculateMVs(const FramePyramid &pSrcGOF, const FramePyramid &pRefGOF,
         int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, bool chroma,
         SearchType searchType, int nSearchParam, int64_t nLambda, int pnew,
-        int64_t thSAD, bool useSatd, bool smooth, bool meander, int deltaFrame);
+        int64_t thSAD, bool useSatd, bool smooth, int deltaFrame);
 
     [[nodiscard]] bool IsUsable(int64_t thscd1, float thscd2) const noexcept;
     [[nodiscard]] BlockData GetBlock(int bx, int by) const noexcept {

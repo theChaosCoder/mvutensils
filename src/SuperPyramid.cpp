@@ -260,8 +260,11 @@ static void RB2Cubic(uint8_t *pDst, const uint8_t *pSrc, ptrdiff_t nDstPitch,
     }
 }
 
+// The size of the next smaller level of a plane: half of it, rounded up to a multiple of ratioUV, for which the filters read
+// up to ratioUV pixels of the padding. Subsampled chroma can have only one, then it's just rounded up. That is luma's size
+// divided by the subsampling, so the plane is still large enough for the blocks, which are laid out on luma
 static int PlaneDimensionLuma(int numPixels, int ratioUV, int pad) noexcept {
-      return (pad >= ratioUV) ? ((numPixels / ratioUV + 1) / 2) * ratioUV : ((numPixels / ratioUV) / 2) * ratioUV;
+      return (pad >= ratioUV) ? std::max(1, ((numPixels / ratioUV + 1) / 2) * ratioUV) : (numPixels + 1) / 2;
 }
 
 // Level 0 size: the frame dimension grown to the smallest whole block grid covering it
@@ -372,6 +375,9 @@ static void DiagonalBilinear(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RES
 template <typename PixelType>
 static void VerticalWiener(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTRICT pSrc8,
     ptrdiff_t nPitch, int nWidth, int nHeight, int bitsPerSample) noexcept {
+    if (nHeight < 7) // no row is far enough from the edges for 6 taps, and those near them are averages
+        return VerticalBilinear<PixelType>(pDst8, pSrc8, nPitch, nWidth, nHeight, bitsPerSample);
+
     PixelType *pDst = (PixelType *)pDst8;
     PixelType *pSrc = (PixelType *)pSrc8;
 
@@ -426,6 +432,9 @@ static void VerticalWiener(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTR
 template <typename PixelType>
 static void HorizontalWiener(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTRICT pSrc8,
     ptrdiff_t nPitch, int nWidth, int nHeight, int bitsPerSample) noexcept {
+    if (nWidth < 7) // see VerticalWiener
+        return HorizontalBilinear<PixelType>(pDst8, pSrc8, nPitch, nWidth, nHeight, bitsPerSample);
+
     PixelType *pDst = (PixelType *)pDst8;
     PixelType *pSrc = (PixelType *)pSrc8;
 
@@ -472,6 +481,9 @@ static void HorizontalWiener(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RES
 template <typename PixelType>
 static void VerticalBicubic(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTRICT pSrc8,
     ptrdiff_t nPitch, int nWidth, int nHeight, int bitsPerSample) noexcept {
+    if (nHeight < 5) // see VerticalWiener
+        return VerticalBilinear<PixelType>(pDst8, pSrc8, nPitch, nWidth, nHeight, bitsPerSample);
+
     PixelType *pDst = (PixelType *)pDst8;
     PixelType *pSrc = (PixelType *)pSrc8;
 
@@ -931,7 +943,7 @@ void FramePyramid::LoadFrameData(const VSFrame *srcFrame, int maxLevel, const st
         chroma = !!vsapi->mapGetInt(props, (prefix + "SuperChroma").c_str(), 0, &err);
 
         if (xRatioUV < 1 || yRatioUV < 1 || xRatioUV > 2 || yRatioUV > 2 || nRealWidth[0] > nWidth[0] || nRealHeight[0] > nHeight[0]
-            || nVPad[0] < 0 || nHPad[0] < 0 || nRealHeight[0] < 1 || nRealWidth[0] < 1 || nLevels < 1 || (nPel != 1 && nPel != 2 && nPel != 4)
+            || nVPad[0] < 1 || nHPad[0] < 1 || nRealHeight[0] < 1 || nRealWidth[0] < 1 || nLevels < 1 || (nPel != 1 && nPel != 2 && nPel != 4)
             || bitsPerSample < 8 || (bitsPerSample > 16 && bitsPerSample != 32) || (chroma && (nHPad[0] % xRatioUV || nVPad[0] % yRatioUV)))
             throw SuperPyramidError("Invalid super frame metadata");
 
@@ -1091,6 +1103,9 @@ void FramePyramid::SetExternalPelPlanes(const VSFrame *srcFrame, const VSFrame *
 
 void FramePyramid::ExportFrameData(VSFrame *dst, const std::string &prefix) const noexcept {
     VSMap *props = vsapi->getFramePropertiesRW(dst);
+
+    // The source frame may carry the planes of an earlier Super call, which readers would find first
+    for (int level = 0; vsapi->mapDeleteKey(props, (prefix + "SuperLevel" + std::to_string(level)).c_str()); level++) {}
 
     for (size_t level = 0; level < pyramidLevels.size(); level++) {
         for (int plane = 0; plane < (chroma ? 3 : 1); plane++) {

@@ -56,6 +56,14 @@ static MVU_FORCE_INLINE void st_pix(uint8_t *p, __mmask16 k, __m512i v) {
         _mm512_mask_storeu_epi32(p, k, v); // float: gathered 32-bit lanes ARE the pixels, store directly
 }
 
+// RoundShare
+static MVU_FORCE_INLINE __m512i round_share(__m512i v) {
+    return _mm512_srai_epi32(_mm512_add_epi32(_mm512_add_epi32(v, _mm512_set1_epi32(127)), _mm512_srli_epi32(v, 31)), 8);
+}
+static MVU_FORCE_INLINE __m256i round_share(__m256i v) {
+    return _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(v, _mm256_set1_epi32(127)), _mm256_srli_epi32(v, 31)), 8);
+}
+
 // (a*b + 256) >> 8 per 32-bit lane, computed through 64-bit products so it is exact even when a*b
 // overflows int32 (the FlowInter "mask * inner" term reaches ~2^33 for 16-bit pixels). a,b unsigned,
 // result (<= ~2^17) fits 32-bit.
@@ -124,7 +132,7 @@ static void flowinter_impl(uint8_t *MVU_RESTRICT pdst, ptrdiff_t dst_pitch,
     const __m512i vtime = _mm512_set1_epi32(time256), vit = _mm512_set1_epi32(it);
 
     auto motion = [&](const uint16_t *VX, int scale, __mmask16 k) {
-        return _mm512_srai_epi32(_mm512_mullo_epi32(_mm512_sub_epi32(ld_u16(VX, k), v32768), _mm512_set1_epi32(scale)), 8);
+        return round_share(_mm512_mullo_epi32(_mm512_sub_epi32(ld_u16(VX, k), v32768), _mm512_set1_epi32(scale)));
     };
 
     for (int h = 0; h < height; h++) {
@@ -180,7 +188,7 @@ static void flowinterextra_impl(uint8_t *MVU_RESTRICT pdst, ptrdiff_t dst_pitch,
     const __m512i vtime = _mm512_set1_epi32(time256), vit = _mm512_set1_epi32(it);
 
     auto motion = [&](const uint16_t *VX, int scale, __mmask16 k) {
-        return _mm512_srai_epi32(_mm512_mullo_epi32(_mm512_sub_epi32(ld_u16(VX, k), v32768), _mm512_set1_epi32(scale)), 8);
+        return round_share(_mm512_mullo_epi32(_mm512_sub_epi32(ld_u16(VX, k), v32768), _mm512_set1_epi32(scale)));
     };
 
     for (int h = 0; h < height; h++) {
@@ -215,7 +223,7 @@ static void flowinterextra_impl(uint8_t *MVU_RESTRICT pdst, ptrdiff_t dst_pitch,
 
 // flowFetch: motion-compensated copy -- one gather + store per pixel, no blend. This is the purest
 // gather kernel (the scalar has ~no arithmetic to amortise), so its speed is exactly vpgatherdd's
-// throughput vs 16 scalar loads. NB the motion rounds (+128) before >>8, unlike FlowInter (truncates).
+// throughput vs 16 scalar loads.
 template <int S>
 static void flowfetch_impl(uint8_t *MVU_RESTRICT pdst, ptrdiff_t dst_pitch, const PyramidPlane &pref,
         const uint16_t *VXFull, const uint16_t *VYFull, ptrdiff_t tilePitch,
@@ -223,10 +231,10 @@ static void flowfetch_impl(uint8_t *MVU_RESTRICT pdst, ptrdiff_t dst_pitch, cons
     tilePitch /= sizeof(uint16_t);
     const int nPelLog = ilog2(pref.nPel);
     const __m512i lanes = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    const __m512i v32768 = _mm512_set1_epi32(32768), v128 = _mm512_set1_epi32(128), vtime = _mm512_set1_epi32(time256);
+    const __m512i v32768 = _mm512_set1_epi32(32768), vtime = _mm512_set1_epi32(time256);
 
-    auto motion = [&](const uint16_t *V, __mmask16 k) { // ((V - 32768)*time256 + 128) >> 8
-        return _mm512_srai_epi32(_mm512_add_epi32(_mm512_mullo_epi32(_mm512_sub_epi32(ld_u16(V, k), v32768), vtime), v128), 8);
+    auto motion = [&](const uint16_t *V, __mmask16 k) {
+        return round_share(_mm512_mullo_epi32(_mm512_sub_epi32(ld_u16(V, k), v32768), vtime));
     };
 
     for (int h = 0; h < height; h++) {
@@ -346,8 +354,8 @@ static void flowblur_impl(uint8_t *MVU_RESTRICT pdst8, ptrdiff_t dst_pitch, cons
 
             if (T < FB_LO) { // scalar walk: too few taps to amortise the gather + horizontal add
                 int64_t s = prefPtr[w];
-                int vxF = vxFd, vyF = vyFd; for (int i = 0; i < mF; i++) { s += *(const PT *)pref.GetPointer<PT>((vxF >> 8) + xBase, (vyF >> 8) + yBase); vxF += vxFd; vyF += vyFd; }
-                int vxB = vxBd, vyB = vyBd; for (int i = 0; i < mB; i++) { s += *(const PT *)pref.GetPointer<PT>((vxB >> 8) + xBase, (vyB >> 8) + yBase); vxB += vxBd; vyB += vyBd; }
+                int vxF = vxFd, vyF = vyFd; for (int i = 0; i < mF; i++) { s += *(const PT *)pref.GetPointer<PT>(RoundShare(vxF) + xBase, RoundShare(vyF) + yBase); vxF += vxFd; vyF += vyFd; }
+                int vxB = vxBd, vyB = vyBd; for (int i = 0; i < mB; i++) { s += *(const PT *)pref.GetPointer<PT>(RoundShare(vxB) + xBase, RoundShare(vyB) + yBase); vxB += vxBd; vyB += vyBd; }
                 pdst[w] = (PT)DivideTapSum(divisors, s, mF + mB + 1);
                 continue;
             }
@@ -366,14 +374,14 @@ static void flowblur_impl(uint8_t *MVU_RESTRICT pdst8, ptrdiff_t dst_pitch, cons
                 __m256i stepX = _mm256_mask_blend_epi32(isBack, fdx, bdx); // isBack ? bd : fd
                 __m256i stepY = _mm256_mask_blend_epi32(isBack, fdy, bdy);
                 __m256i tapidx = _mm256_mask_blend_epi32(isBack, _mm256_sub_epi32(pos, mBm1), _mm256_add_epi32(pos, vone)); // isBack ? pos+1 : pos-mB+1
-                __m256i coordX = _mm256_add_epi32(_mm256_srai_epi32(_mm256_mullo_epi32(tapidx, stepX), 8), vxBaseV);
-                __m256i coordY = _mm256_add_epi32(_mm256_srai_epi32(_mm256_mullo_epi32(tapidx, stepY), 8), vyBaseV);
+                __m256i coordX = _mm256_add_epi32(round_share(_mm256_mullo_epi32(tapidx, stepX)), vxBaseV);
+                __m256i coordY = _mm256_add_epi32(round_share(_mm256_mullo_epi32(tapidx, stepY)), vyBaseV);
                 s += (uint32_t)hsum8_epi32(mc_gather8<S>(pref, coordX, coordY, active));
             }
             for (int p = FB_CAP; p < T; p++) { // scalar remainder for any taps beyond the 32-tap gather capacity
                 bool back = p < mB;
                 int sx = back ? vxBd : vxFd, sy = back ? vyBd : vyFd, ti = back ? p + 1 : p - mB + 1;
-                s += *(const PT *)pref.GetPointer<PT>(((ti * sx) >> 8) + xBase, ((ti * sy) >> 8) + yBase);
+                s += *(const PT *)pref.GetPointer<PT>(RoundShare(ti * sx) + xBase, RoundShare(ti * sy) + yBase);
             }
             pdst[w] = (PT)DivideTapSum(divisors, s, mF + mB + 1);
         }
@@ -433,8 +441,8 @@ static void flowblur_impl_f32(uint8_t *MVU_RESTRICT pdst8, ptrdiff_t dst_pitch, 
 
             if (T < FB_LO) { // scalar walk (double accumulation, matches FlowBlur_scalar<float>)
                 double s = prefPtr[w];
-                int vxF = vxFd, vyF = vyFd; for (int i = 0; i < mF; i++) { s += *(const float *)pref.GetPointer<float>((vxF >> 8) + xBase, (vyF >> 8) + yBase); vxF += vxFd; vyF += vyFd; }
-                int vxB = vxBd, vyB = vyBd; for (int i = 0; i < mB; i++) { s += *(const float *)pref.GetPointer<float>((vxB >> 8) + xBase, (vyB >> 8) + yBase); vxB += vxBd; vyB += vyBd; }
+                int vxF = vxFd, vyF = vyFd; for (int i = 0; i < mF; i++) { s += *(const float *)pref.GetPointer<float>(RoundShare(vxF) + xBase, RoundShare(vyF) + yBase); vxF += vxFd; vyF += vyFd; }
+                int vxB = vxBd, vyB = vyBd; for (int i = 0; i < mB; i++) { s += *(const float *)pref.GetPointer<float>(RoundShare(vxB) + xBase, RoundShare(vyB) + yBase); vxB += vxBd; vyB += vyBd; }
                 pdst[w] = (float)(s / (mF + mB + 1));
                 continue;
             }
@@ -453,8 +461,8 @@ static void flowblur_impl_f32(uint8_t *MVU_RESTRICT pdst8, ptrdiff_t dst_pitch, 
                 __m256i stepX = _mm256_mask_blend_epi32(isBack, fdx, bdx); // isBack ? bd : fd
                 __m256i stepY = _mm256_mask_blend_epi32(isBack, fdy, bdy);
                 __m256i tapidx = _mm256_mask_blend_epi32(isBack, _mm256_sub_epi32(pos, mBm1), _mm256_add_epi32(pos, vone)); // isBack ? pos+1 : pos-mB+1
-                __m256i coordX = _mm256_add_epi32(_mm256_srai_epi32(_mm256_mullo_epi32(tapidx, stepX), 8), vxBaseV);
-                __m256i coordY = _mm256_add_epi32(_mm256_srai_epi32(_mm256_mullo_epi32(tapidx, stepY), 8), vyBaseV);
+                __m256i coordX = _mm256_add_epi32(round_share(_mm256_mullo_epi32(tapidx, stepX)), vxBaseV);
+                __m256i coordY = _mm256_add_epi32(round_share(_mm256_mullo_epi32(tapidx, stepY)), vyBaseV);
                 // gather float taps (raw 32 bits); masked-off lanes are 0 -> 0.0f -> add 0.0 to accD
                 __m256i g = mc_gather8<4>(pref, coordX, coordY, active);
                 accD = _mm512_add_pd(accD, _mm512_cvtps_pd(_mm256_castsi256_ps(g)));
@@ -463,7 +471,7 @@ static void flowblur_impl_f32(uint8_t *MVU_RESTRICT pdst8, ptrdiff_t dst_pitch, 
             for (int p = FB_CAP; p < T; p++) { // scalar remainder for any taps beyond the 32-tap gather capacity
                 bool back = p < mB;
                 int sx = back ? vxBd : vxFd, sy = back ? vyBd : vyFd, ti = back ? p + 1 : p - mB + 1;
-                s += *(const float *)pref.GetPointer<float>(((ti * sx) >> 8) + xBase, ((ti * sy) >> 8) + yBase);
+                s += *(const float *)pref.GetPointer<float>(RoundShare(ti * sx) + xBase, RoundShare(ti * sy) + yBase);
             }
             pdst[w] = (float)(s / (mF + mB + 1));
         }
