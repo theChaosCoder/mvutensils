@@ -166,7 +166,9 @@ static inline const uint8_t *blockPointer(bool isUsable, const std::optional<Mot
     const BlockData block = blocks->GetBlock(bx, by);
     int blx = (block.x << nLogPel) + block.vector.x;
     int bly = (block.y << nLogPel) + block.vector.y;
-    return pPlane->planes[plane].GetPointer<PixelType>(plane ? blx >> xSubUV : blx, plane ? bly >> ySubUV : bly);
+    if (plane)
+        return pPlane->planes[1].GetPointer<PixelType, 2>(blx >> xSubUV, bly >> ySubUV);
+    return pPlane->planes[0].GetPointer<PixelType>(blx, bly);
 }
 
 

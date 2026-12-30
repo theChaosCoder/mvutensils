@@ -122,7 +122,7 @@ private:
     // the frame to compare to, may be possible to pass prefframe instead of whole pob to some functions
     // constant the whole time
     const FramePyramidLevel *pRefFrame = nullptr;
-    ptrdiff_t nRefPitch[3] = {};
+    ptrdiff_t nRefPitch[2] = {};
 
     // These are all used deep in motion estimation
     VECTOR bestMV;    /* best vector found so far during the search */
@@ -134,25 +134,22 @@ private:
     int nDyMin; /* minimum y coordinate for the vector */
     int nDxMax; /* maximum x corrdinate for the vector */
     int nDyMax; /* maximum y coordinate for the vector */
-    int x[3];       /* absolute x coordinate of the origin of the block in the reference frame */
-    int y[3];       /* absolute y coordinate of the origin of the block in the reference frame */
+    int x[2];       /* absolute x coordinate of the origin of the block in the reference frame */
+    int y[2];       /* absolute y coordinate of the origin of the block in the reference frame */
     int64_t nLambda;       /* vector cost factor */
 
     // unknown
     VECTOR globalMVPredictor;  // predictor of global motion vector
 
     // Set for each block
-    int nSrcPitch_temp[3];
-    uint8_t *pSrc_temp[3] = {}; //for easy WRITE access to temp block
+    int nSrcPitch_temp[2];
+    uint8_t *pSrc_temp[2] = {}; //for easy WRITE access to temp block
 private:
     template <int nLogPel, typename PixelType>
     const uint8_t *GetRefBlock(int nVx, int nVy) const noexcept;
 
     template <int nLogPel, typename PixelType>
-    const uint8_t *GetRefBlockU(int nVx, int nVy) const noexcept;
-
-    template <int nLogPel, typename PixelType>
-    const uint8_t *GetRefBlockV(int nVx, int nVy) const noexcept;
+    const uint8_t *GetRefBlockUV(int nVx, int nVy) const noexcept;
 
     template <int nLogPel, int flags, typename PixelType>
     void CheckMV_Template(int vx, int vy, int *dir, int val) noexcept;

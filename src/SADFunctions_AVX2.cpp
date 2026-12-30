@@ -136,6 +136,10 @@ static constexpr auto sad_functions_packed_src = std::to_array<FunctionTableEntr
 // The kernels that honour nSrcPitch
 static constexpr auto sad_functions = std::to_array<FunctionTableEntry<SADFunction>>({
     // 8-bit: width >= 32 (16-wide needs a packed source)
+    SAD_U8_AVX2(32, 2)
+    SAD_U8_AVX2(32, 4)
+    SAD_U8_AVX2(64, 8)
+    SAD_U8_AVX2(128, 16)
     SAD_U8_AVX2(32, 8)
     SAD_U8_AVX2(32, 16)
     SAD_U8_AVX2(32, 32)
@@ -154,6 +158,11 @@ static constexpr auto sad_functions = std::to_array<FunctionTableEntry<SADFuncti
     SAD_U16_AVX2(16, 8)
     SAD_U16_AVX2(16, 16)
     SAD_U16_AVX2(16, 32)
+    SAD_U16_AVX2(32, 1)
+    SAD_U16_AVX2(32, 2)
+    SAD_U16_AVX2(32, 4)
+    SAD_U16_AVX2(64, 8)
+    SAD_U16_AVX2(128, 16)
     SAD_U16_AVX2(32, 8)
     SAD_U16_AVX2(32, 16)
     SAD_U16_AVX2(32, 32)
@@ -168,6 +177,7 @@ static constexpr auto sad_functions = std::to_array<FunctionTableEntry<SADFuncti
     // 32-bit float: width >= 8 only (YMM). W < 8 uses the auto-vec C baseline -- no SSE2 float kernel.
     SAD_F32_AVX2(8, 1) SAD_F32_AVX2(8, 2) SAD_F32_AVX2(8, 4) SAD_F32_AVX2(8, 8) SAD_F32_AVX2(8, 16)
     SAD_F32_AVX2(16, 1) SAD_F32_AVX2(16, 2) SAD_F32_AVX2(16, 4) SAD_F32_AVX2(16, 8) SAD_F32_AVX2(16, 16) SAD_F32_AVX2(16, 32)
+    SAD_F32_AVX2(32, 1) SAD_F32_AVX2(32, 2) SAD_F32_AVX2(32, 4) SAD_F32_AVX2(64, 8) SAD_F32_AVX2(128, 16)
     SAD_F32_AVX2(32, 8) SAD_F32_AVX2(32, 16) SAD_F32_AVX2(32, 32) SAD_F32_AVX2(32, 64)
     SAD_F32_AVX2(64, 16) SAD_F32_AVX2(64, 32) SAD_F32_AVX2(64, 64) SAD_F32_AVX2(64, 128)
     SAD_F32_AVX2(128, 32) SAD_F32_AVX2(128, 64) SAD_F32_AVX2(128, 128)

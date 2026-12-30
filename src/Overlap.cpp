@@ -26,12 +26,12 @@
 #include "FunctionTable.h"
 #include "Overlap.h"
 
-void OverlapWindows::Init(int nx, int ny, int ox, int oy) {
+void OverlapWindows::Init(int nx, int ny, int ox, int oy, int channels) {
     this->nx = nx;
     this->ny = ny;
     this->ox = ox;
     this->oy = oy;
-    this->size = nx * ny;
+    this->size = nx * channels * ny;
 
     // The weights along one axis: raised cosines over the overlap with each neighbour, 1 everywhere else.
     // neighbours: 1 = the previous block, 2 = the next one, 3 = both
@@ -55,8 +55,8 @@ void OverlapWindows::Init(int nx, int ny, int ox, int oy) {
         for (int neighboursX = 0; neighboursX < 4; neighboursX++) {
             const std::vector<float> wx = axis(nx, ox, neighboursX);
             for (int j = 0; j < ny; j++)
-                for (int i = 0; i < nx; i++)
-                    *win++ = static_cast<int16_t>(wy[j] * wx[i] * 2048 + 0.5f);
+                for (int i = 0; i < nx * channels; i++)
+                    *win++ = static_cast<int16_t>(wy[j] * wx[i / channels] * 2048 + 0.5f);
         }
     }
 }
@@ -230,6 +230,11 @@ static constexpr auto overlaps_functions = std::to_array<FunctionTableEntry<Over
     OVERS(16, 8)
     OVERS(16, 16)
     OVERS(16, 32)
+    OVERS(32, 1)
+    OVERS(32, 2)
+    OVERS(32, 4)
+    OVERS(64, 8)
+    OVERS(128, 16)
     OVERS(32, 8)
     OVERS(32, 16)
     OVERS(32, 32)

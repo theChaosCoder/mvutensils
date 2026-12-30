@@ -305,7 +305,9 @@ unsigned int sad_c(const uint8_t *pSrc8, intptr_t nSrcPitch, const uint8_t *pRef
 #define SAD_SIZES(X) \
     X(2, 2) X(2, 4) X(4, 2) X(4, 4) X(4, 8) X(8, 1) X(8, 2) X(8, 4) X(8, 8) X(8, 16) \
     X(16, 1) X(16, 2) X(16, 4) X(16, 8) X(16, 16) X(16, 32) X(32, 8) X(32, 16) X(32, 32) X(32, 64) \
-    X(64, 16) X(64, 32) X(64, 64) X(64, 128) X(128, 32) X(128, 64) X(128, 128)
+    X(64, 16) X(64, 32) X(64, 64) X(64, 128) X(128, 32) X(128, 64) X(128, 128) \
+    /* only as interleaved chroma of 4:4:4 and 4:4:0 */ \
+    X(32, 1) X(32, 2) X(32, 4) X(64, 8) X(128, 16)
 
 static constexpr auto sad_functions = std::to_array<FunctionTableEntry<SADFunction>>({ SAD_SIZES(SAD) });
 #if defined(MVTOOLS_X86)

@@ -232,43 +232,22 @@ const uint8_t *MotionBlockLevel::GetRefBlock(int nVx, int nVy) const noexcept {
 
 
 template <int nLogPelT, typename PixelType>
-const uint8_t *MotionBlockLevel::GetRefBlockU(int nVx, int nVy) const noexcept {
+const uint8_t *MotionBlockLevel::GetRefBlockUV(int nVx, int nVy) const noexcept {
     int xbias = (nVx < 0) * ((1 << nLogxRatioUV) - 1);
     int ybias = (nVy < 0) * ((1 << nLogyRatioUV) - 1);
 
     if constexpr (nLogPelT == 0)
-        return pRefFrame->planes[1].GetAbsolutePointerPel1<PixelType>(
+        return pRefFrame->planes[1].GetAbsolutePointerPel1<PixelType, 2>(
             x[1] + ((nVx + xbias) >> nLogxRatioUV),
             y[1] + ((nVy + ybias) >> nLogyRatioUV));
     else if constexpr (nLogPelT == 1)
-        return pRefFrame->planes[1].GetAbsolutePointerPel2<PixelType>(
+        return pRefFrame->planes[1].GetAbsolutePointerPel2<PixelType, 2>(
             x[1] * 2 + ((nVx + xbias) >> nLogxRatioUV),
             y[1] * 2 + ((nVy + ybias) >> nLogyRatioUV));
     else if constexpr (nLogPelT == 2)
-        return pRefFrame->planes[1].GetAbsolutePointerPel4<PixelType>(
+        return pRefFrame->planes[1].GetAbsolutePointerPel4<PixelType, 2>(
             x[1] * 4 + ((nVx + xbias) >> nLogxRatioUV),
             y[1] * 4 + ((nVy + ybias) >> nLogyRatioUV));
-    return nullptr;
-}
-
-
-template <int nLogPelT, typename PixelType>
-const uint8_t *MotionBlockLevel::GetRefBlockV(int nVx, int nVy) const noexcept {
-    int xbias = (nVx < 0) * ((1 << nLogxRatioUV) - 1);
-    int ybias = (nVy < 0) * ((1 << nLogyRatioUV) - 1);
-
-    if constexpr (nLogPelT == 0)
-        return pRefFrame->planes[2].GetAbsolutePointerPel1<PixelType>(
-            x[2] + ((nVx + xbias) >> nLogxRatioUV),
-            y[2] + ((nVy + ybias) >> nLogyRatioUV));
-    else if constexpr (nLogPelT == 1)
-        return pRefFrame->planes[2].GetAbsolutePointerPel2<PixelType>(
-            x[2] * 2 + ((nVx + xbias) >> nLogxRatioUV),
-            y[2] * 2 + ((nVy + ybias) >> nLogyRatioUV));
-    else if constexpr (nLogPelT == 2)
-        return pRefFrame->planes[2].GetAbsolutePointerPel4<PixelType>(
-            x[2] * 4 + ((nVx + xbias) >> nLogxRatioUV),
-            y[2] * 4 + ((nVy + ybias) >> nLogyRatioUV));
     return nullptr;
 }
 
@@ -318,8 +297,7 @@ void MotionBlockLevel::CheckMV_Slow(int vx, int vy, int64_t cost, int *dir, int 
 
     int64_t saduv = 0;
     if (chroma) {
-        saduv += SADCHROMA(pSrc_temp[1], nSrcPitch_temp[1], GetRefBlockU<nLogPel, PixelType>(vx, vy), nRefPitch[1]);
-        saduv += SADCHROMA(pSrc_temp[2], nSrcPitch_temp[2], GetRefBlockV<nLogPel, PixelType>(vx, vy), nRefPitch[2]);
+        saduv = SADCHROMA(pSrc_temp[1], nSrcPitch_temp[1], GetRefBlockUV<nLogPel, PixelType>(vx, vy), nRefPitch[1]);
 
         cost += saduv + ((flags & CHECKMV_PENALTYNEW) ? ((penaltyNew * saduv) >> 8) : 0);
         if (cost >= nMinCost)
@@ -414,7 +392,6 @@ void MotionBlockLevel::Initialize(int _nBlkX, int _nBlkY, int _nBlkSizeX, int _n
 MotionBlockLevel::~MotionBlockLevel() {
     mvu_aligned_free(pSrc_temp[0]);
     mvu_aligned_free(pSrc_temp[1]);
-    mvu_aligned_free(pSrc_temp[2]);
 }
 
 void MotionBlockLevel::FetchPredictors(int blkidx, int blkx, int blky, int blkScanDir, VECTOR predictors[4]) noexcept {
@@ -475,20 +452,18 @@ void MotionBlockLevel::InitMotionEstimationFields(bool useSatd, bool chroma, int
         SAD = selectSADFunction(nBlkSizeX, nBlkSizeY, bytesPerSample * 8);
     BLITLUMA = selectCopyFunction(nBlkSizeX, nBlkSizeY, bytesPerSample * 8);
     if (chroma) {
-        SADCHROMA = selectSADFunction(nBlkSizeX / xRatioUV, nBlkSizeY / yRatioUV, bytesPerSample * 8);
-        BLITCHROMA = selectCopyFunction(nBlkSizeX / xRatioUV, nBlkSizeY / yRatioUV, bytesPerSample * 8);
+        SADCHROMA = selectSADFunction(nBlkSizeX / xRatioUV * 2, nBlkSizeY / yRatioUV, bytesPerSample * 8);
+        BLITCHROMA = selectCopyFunction(nBlkSizeX / xRatioUV * 2, nBlkSizeY / yRatioUV, bytesPerSample * 8);
     }
 
     // 64-byte alignment for the block buffers (cache-line aligned for the SIMD SAD/SATD loads)
     static constexpr size_t ALIGN_PLANES = 64;
 
     nSrcPitch_temp[0] = nBlkSizeX * bytesPerSample;
-    nSrcPitch_temp[1] = nBlkSizeX / xRatioUV * bytesPerSample;
-    nSrcPitch_temp[2] = nSrcPitch_temp[1];
+    nSrcPitch_temp[1] = nBlkSizeX / xRatioUV * 2 * bytesPerSample;
 
     pSrc_temp[0] = mvu_aligned_malloc<uint8_t>(nBlkSizeY * nSrcPitch_temp[0], ALIGN_PLANES);
     pSrc_temp[1] = mvu_aligned_malloc<uint8_t>(nBlkSizeY / yRatioUV * nSrcPitch_temp[1], ALIGN_PLANES);
-    pSrc_temp[2] = mvu_aligned_malloc<uint8_t>(nBlkSizeY / yRatioUV * nSrcPitch_temp[2], ALIGN_PLANES);
 
 #undef ALIGN_PLANES
 }
@@ -780,8 +755,7 @@ void MotionBlockLevel::PseudoEPZSearch(int blkIdx, int blkx, int blky, int blkSc
     auto rawSad = [&](int mvx, int mvy) noexcept -> int64_t {
         int64_t s = SAD(pSrc_temp[0], nSrcPitch_temp[0], GetRefBlock<nLogPel, PixelType>(mvx, mvy), nRefPitch[0]);
         if (chroma) {
-            s += SADCHROMA(pSrc_temp[1], nSrcPitch_temp[1], GetRefBlockU<nLogPel, PixelType>(mvx, mvy), nRefPitch[1]);
-            s += SADCHROMA(pSrc_temp[2], nSrcPitch_temp[2], GetRefBlockV<nLogPel, PixelType>(mvx, mvy), nRefPitch[2]);
+            s += SADCHROMA(pSrc_temp[1], nSrcPitch_temp[1], GetRefBlockUV<nLogPel, PixelType>(mvx, mvy), nRefPitch[1]);
         }
         return s;
     };
@@ -941,13 +915,11 @@ void MotionBlockLevel::DoSearchMVs(const FramePyramidLevel &pSrcFrame, const Fra
 
     if (chroma) {
         y[1] = pSrcFrame.planes[1].nVPadding;
-        y[2] = pSrcFrame.planes[2].nVPadding;
     }
 
     nRefPitch[0] = pRefFrame.planes[0].nPitch;
     if (chroma) {
         nRefPitch[1] = pRefFrame.planes[1].nPitch;
-        nRefPitch[2] = pRefFrame.planes[2].nPitch;
     }
 
     searchType = st;
@@ -972,13 +944,11 @@ void MotionBlockLevel::DoSearchMVs(const FramePyramidLevel &pSrcFrame, const Fra
             x[0] = pSrcFrame.planes[0].nHPadding;
             if (chroma) {
                 x[1] = pSrcFrame.planes[1].nHPadding;
-                x[2] = pSrcFrame.planes[2].nHPadding;
             }
         } else { // start with rightmost block, but it is already set at prev row
             x[0] = pSrcFrame.planes[0].nHPadding + (nBlkSizeX - nOverlapX) * (nBlkX - 1);
             if (chroma) {
                 x[1] = pSrcFrame.planes[1].nHPadding + ((nBlkSizeX - nOverlapX) / xRatioUV) * (nBlkX - 1);
-                x[2] = pSrcFrame.planes[2].nHPadding + ((nBlkSizeX - nOverlapX) / xRatioUV) * (nBlkX - 1);
             }
         }
         for (int iblkx = 0; iblkx < nBlkX; iblkx++) {
@@ -988,8 +958,7 @@ void MotionBlockLevel::DoSearchMVs(const FramePyramidLevel &pSrcFrame, const Fra
             //create aligned copy
             BLITLUMA(pSrc_temp[0], nSrcPitch_temp[0], pSrcFrame.planes[0].GetAbsolutePointerPel1<PixelType>(x[0], y[0]), pSrcFrame.planes[0].nPitch);
             if (chroma) {
-                BLITCHROMA(pSrc_temp[1], nSrcPitch_temp[1], pSrcFrame.planes[1].GetAbsolutePointerPel1<PixelType>(x[1], y[1]), pSrcFrame.planes[1].nPitch);
-                BLITCHROMA(pSrc_temp[2], nSrcPitch_temp[2], pSrcFrame.planes[2].GetAbsolutePointerPel1<PixelType>(x[2], y[2]), pSrcFrame.planes[2].nPitch);
+                BLITCHROMA(pSrc_temp[1], nSrcPitch_temp[1], pSrcFrame.planes[1].GetAbsolutePointerPel1<PixelType, 2>(x[1], y[1]), pSrcFrame.planes[1].nPitch);
             }
 
             if (blky == 0)
@@ -1018,7 +987,6 @@ void MotionBlockLevel::DoSearchMVs(const FramePyramidLevel &pSrcFrame, const Fra
                 x[0] += (nBlkSizeX - nOverlapX) * blkScanDir;
                 if (chroma) {
                     x[1] += ((nBlkSizeX - nOverlapX) >> nLogxRatioUV) * blkScanDir;
-                    x[2] += ((nBlkSizeX - nOverlapX) >> nLogxRatioUV) * blkScanDir;
                 }
             }
         }
@@ -1027,7 +995,6 @@ void MotionBlockLevel::DoSearchMVs(const FramePyramidLevel &pSrcFrame, const Fra
         y[0] += (nBlkSizeY - nOverlapY);
         if (chroma) {
             y[1] += ((nBlkSizeY - nOverlapY) >> nLogyRatioUV);
-            y[2] += ((nBlkSizeY - nOverlapY) >> nLogyRatioUV);
         }
     }
 }
@@ -1147,18 +1114,16 @@ void MotionBlockLevel::DoRecalculateMVs(const FramePyramidLevel &pSrcFrame, cons
     // A block's first SAD reads it where it is in the super frame. Only a search, which compares many candidates against
     // it, copies it to the aligned buffer, so most blocks skip the copy. (SATD kernels honour any source pitch.)
     const SADFunction sadInPlace = useSatd ? SAD : selectSADFunctionAnySource(nBlkSizeX, nBlkSizeY, sizeof(PixelType) * 8);
-    const SADFunction sadInPlaceChroma = chroma ? selectSADFunctionAnySource(nBlkSizeX / xRatioUV, nBlkSizeY / yRatioUV, sizeof(PixelType) * 8) : nullptr;
+    const SADFunction sadInPlaceChroma = chroma ? selectSADFunctionAnySource(nBlkSizeX / xRatioUV * 2, nBlkSizeY / yRatioUV, sizeof(PixelType) * 8) : nullptr;
 
     y[0] = pSrcFrame.planes[0].nVPadding;
     if (chroma) {
         y[1] = pSrcFrame.planes[1].nVPadding;
-        y[2] = pSrcFrame.planes[2].nVPadding;
     }
 
     nRefPitch[0] = pRefFrame.planes[0].nPitch;
     if (chroma) {
         nRefPitch[1] = pRefFrame.planes[1].nPitch;
-        nRefPitch[2] = pRefFrame.planes[2].nPitch;
     }
 
     searchType = st;
@@ -1171,14 +1136,12 @@ void MotionBlockLevel::DoRecalculateMVs(const FramePyramidLevel &pSrcFrame, cons
         x[0] = pSrcFrame.planes[0].nHPadding;
         if (chroma) {
             x[1] = pSrcFrame.planes[1].nHPadding;
-            x[2] = pSrcFrame.planes[2].nHPadding;
         }
         for (int blkx = 0; blkx < nBlkX; blkx++) {
-            const uint8_t *pRealSrc[3] = {};
+            const uint8_t *pRealSrc[2] = {};
             pRealSrc[0] = pSrcFrame.planes[0].GetAbsolutePointerPel1<PixelType>(x[0], y[0]);
             if (chroma) {
-                pRealSrc[1] = pSrcFrame.planes[1].GetAbsolutePointerPel1<PixelType>(x[1], y[1]);
-                pRealSrc[2] = pSrcFrame.planes[2].GetAbsolutePointerPel1<PixelType>(x[2], y[2]);
+                pRealSrc[1] = pSrcFrame.planes[1].GetAbsolutePointerPel1<PixelType, 2>(x[1], y[1]);
             }
 
             if (blky == 0)
@@ -1249,8 +1212,7 @@ void MotionBlockLevel::DoRecalculateMVs(const FramePyramidLevel &pSrcFrame, cons
 
             int64_t sad = sadInPlace(pRealSrc[0], pSrcFrame.planes[0].nPitch, GetRefBlock<nLogPel, PixelType>(predictor.x, predictor.y), nRefPitch[0]);
             if (chroma) {
-                sad += sadInPlaceChroma(pRealSrc[1], pSrcFrame.planes[1].nPitch, GetRefBlockU<nLogPel, PixelType>(predictor.x, predictor.y), nRefPitch[1]);
-                sad += sadInPlaceChroma(pRealSrc[2], pSrcFrame.planes[2].nPitch, GetRefBlockV<nLogPel, PixelType>(predictor.x, predictor.y), nRefPitch[2]);
+                sad += sadInPlaceChroma(pRealSrc[1], pSrcFrame.planes[1].nPitch, GetRefBlockUV<nLogPel, PixelType>(predictor.x, predictor.y), nRefPitch[1]);
             }
             bestMV.sad = sad;
             nMinCost = sad;
@@ -1259,7 +1221,6 @@ void MotionBlockLevel::DoRecalculateMVs(const FramePyramidLevel &pSrcFrame, cons
                 BLITLUMA(pSrc_temp[0], nSrcPitch_temp[0], pRealSrc[0], pSrcFrame.planes[0].nPitch);
                 if (chroma) {
                     BLITCHROMA(pSrc_temp[1], nSrcPitch_temp[1], pRealSrc[1], pSrcFrame.planes[1].nPitch);
-                    BLITCHROMA(pSrc_temp[2], nSrcPitch_temp[2], pRealSrc[2], pSrcFrame.planes[2].nPitch);
                 }
 
                 // then, we refine, according to the search type
@@ -1302,7 +1263,6 @@ void MotionBlockLevel::DoRecalculateMVs(const FramePyramidLevel &pSrcFrame, cons
             x[0] += nBlkSizeX - nOverlapX;
             if (chroma) {
                 x[1] += (nBlkSizeX - nOverlapX) >> nLogxRatioUV;
-                x[2] += (nBlkSizeX - nOverlapX) >> nLogxRatioUV;
             }
         }
         pBlkData += nBlkX;
@@ -1310,7 +1270,6 @@ void MotionBlockLevel::DoRecalculateMVs(const FramePyramidLevel &pSrcFrame, cons
         y[0] += (nBlkSizeY - nOverlapY);
         if (chroma) {
             y[1] += ((nBlkSizeY - nOverlapY) >> nLogyRatioUV);
-            y[2] += ((nBlkSizeY - nOverlapY) >> nLogyRatioUV);
         }
     }
 }

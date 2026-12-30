@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <VapourSynth4.h>
+#include "Common.h"
 
 class SuperPyramidError : public std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -50,6 +51,45 @@ enum class RFilterParam {
 // if nPel > 1 it also stores the relevant offset images in pPlane[1..3] or pPlane[1..15] for pel 2 and 4 respectively
 // If an external pel clip is supplied the data at (0, 0) is discarded and the original size level 0 frame data is used instead
 // The pPlane allocations are completely independent of each other and can be exported
+//
+// Chroma is one plane, planes[1], that holds U and V interleaved: a pixel of it is a pair of samples. All sizes, paddings and
+// coordinates count pixels; kChannels and the C parameter of the functions below say how many samples one pixel has.
+
+inline constexpr int kChannels[2] = { 1, 2 };
+
+// An interleaved pair of samples as one integer. The types may alias the samples (MSVC never assumes otherwise)
+#if defined(_MSC_VER) && !defined(__clang__)
+#define MVU_MAY_ALIAS
+#else
+#define MVU_MAY_ALIAS __attribute__((__may_alias__))
+#endif
+template <typename PixelType> struct InterleavedPair;
+template <> struct InterleavedPair<uint8_t> { typedef uint8_t MVU_MAY_ALIAS Sample; typedef uint16_t MVU_MAY_ALIAS Pair; };
+template <> struct InterleavedPair<uint16_t> { typedef uint16_t MVU_MAY_ALIAS Sample; typedef uint32_t MVU_MAY_ALIAS Pair; };
+template <> struct InterleavedPair<float> { typedef uint32_t MVU_MAY_ALIAS Sample; typedef uint64_t MVU_MAY_ALIAS Pair; };
+
+// What a pixel of C samples is copied as (not std::conditional_t, a template argument loses the attribute)
+template <typename PixelType, int C> struct PixelUnit { typedef PixelType Type; };
+template <typename PixelType> struct PixelUnit<PixelType, 2> { typedef typename InterleavedPair<PixelType>::Pair Type; };
+
+template <typename PixelType>
+static inline void WeaveRow(void *MVU_RESTRICT dst, const void *MVU_RESTRICT u, const void *MVU_RESTRICT v, int nPixels) noexcept {
+    using Sample = typename InterleavedPair<PixelType>::Sample;
+    using Pair = typename InterleavedPair<PixelType>::Pair;
+    for (int x = 0; x < nPixels; x++)
+        static_cast<Pair *>(dst)[x] = static_cast<Pair>(static_cast<const Sample *>(u)[x] | static_cast<uint64_t>(static_cast<const Sample *>(v)[x]) << (8 * sizeof(Sample)));
+}
+
+template <typename PixelType>
+static inline void UnweaveRow(void *MVU_RESTRICT u, void *MVU_RESTRICT v, const void *MVU_RESTRICT src, int nPixels) noexcept {
+    using Sample = typename InterleavedPair<PixelType>::Sample;
+    using Pair = typename InterleavedPair<PixelType>::Pair;
+    for (int x = 0; x < nPixels; x++) {
+        const Pair p = static_cast<const Pair *>(src)[x];
+        static_cast<Sample *>(u)[x] = static_cast<Sample>(p);
+        static_cast<Sample *>(v)[x] = static_cast<Sample>(p >> (8 * sizeof(Sample)));
+    }
+}
 
 class PyramidPlane {
     friend class FramePyramid;
@@ -80,82 +120,84 @@ public:
     int nVPaddingPel = -1;
 
     int nPel = 1; // 1 on all planes except the topmost where it can be 1, 2 or 4
+    // The samples of one pixel, 2 for the chroma plane
+    int nChannels = 1;
 
-    template<typename PixelType>
+    template<typename PixelType, int C = 1>
     const uint8_t *GetAbsolutePointerPel1(int nX, int nY) const noexcept {
-        return pPlane[0] + nX * sizeof(PixelType) + nY * nPitch;
+        return pPlane[0] + nX * static_cast<ptrdiff_t>(sizeof(PixelType) * C) + nY * nPitch;
     }
 
-    template<typename PixelType>
+    template<typename PixelType, int C = 1>
     const uint8_t *GetAbsolutePointerPel2(int nX, int nY) const noexcept {
         int idx = (nX & 1) | ((nY & 1) << 1);
         nX >>= 1;
         nY >>= 1;
-        return pPlane[idx] + nX * sizeof(PixelType) + nY * nPitch;
+        return pPlane[idx] + nX * static_cast<ptrdiff_t>(sizeof(PixelType) * C) + nY * nPitch;
     }
 
-    template<typename PixelType>
+    template<typename PixelType, int C = 1>
     const uint8_t *GetAbsolutePointerPel4(int nX, int nY) const noexcept {
         int idx = (nX & 3) | ((nY & 3) << 2);
         nX >>= 2;
         nY >>= 2;
-        return pPlane[idx] + nX * sizeof(PixelType) + nY * nPitch;
+        return pPlane[idx] + nX * static_cast<ptrdiff_t>(sizeof(PixelType) * C) + nY * nPitch;
     }
 
-    template<typename PixelType>
+    template<typename PixelType, int C = 1>
     const uint8_t *GetAbsolutePointer(int nX, int nY) const noexcept {
         if (nPel == 1)
-            return pPlane[0] + nX * sizeof(PixelType) + nY * nPitch;
+            return pPlane[0] + nX * static_cast<ptrdiff_t>(sizeof(PixelType) * C) + nY * nPitch;
         else if (nPel == 2) {
             int idx = (nX & 1) | ((nY & 1) << 1);
             nX >>= 1;
             nY >>= 1;
-            return pPlane[idx] + nX * sizeof(PixelType) + nY * nPitch;
+            return pPlane[idx] + nX * static_cast<ptrdiff_t>(sizeof(PixelType) * C) + nY * nPitch;
         } else { // nPel = 4
             int idx = (nX & 3) | ((nY & 3) << 2);
             nX >>= 2;
             nY >>= 2;
-            return pPlane[idx] + nX * sizeof(PixelType) + nY * nPitch;
+            return pPlane[idx] + nX * static_cast<ptrdiff_t>(sizeof(PixelType) * C) + nY * nPitch;
         }
     }
 
-    template<typename PixelType>
+    template<typename PixelType, int C = 1>
     const uint8_t *GetPointer(int nX, int nY) const noexcept {
         assert(nHPaddingPel >= 0 && nVPaddingPel >= 0);
-        return GetAbsolutePointer<PixelType>(nX + nHPaddingPel, nY + nVPaddingPel);
+        return GetAbsolutePointer<PixelType, C>(nX + nHPaddingPel, nY + nVPaddingPel);
     }
 
 private:
     const VSFrame *storage = nullptr;
 
-    template<typename PixelType>
+    template<typename PixelType, int C>
     void CopyAndPadPlane(const VSFrame *src, int plane, int hPad, int vPad, int nBlkSizePadX, int nBlkSizePadY, int nPel, VSCore *core, const VSAPI *vsapi) noexcept;
 
-    template<typename PixelType>
+    template<typename PixelType, int C>
     void ReducePlane(const PyramidPlane &src, int xRatioUV, int yRatioUV, RFilterParam rFilter, uint8_t *tempBuffer, VSCore *core, const VSAPI *vsapi) noexcept;
 
-    template<typename PixelType>
+    template<typename PixelType, int C>
     void GeneratePelPlanes(SharpParam sharp, const VSAPI *vsapi) noexcept;
 
-    template<typename PixelType>
+    template<typename PixelType, int C>
     void SetExternalPelPlanes(const VSFrame *pelFrame, int plane, const VSAPI *vsapi);
 
-    void FromExternalPlane(const VSFrame *planeFrame, int hPad, int vPad, int tailGuardLines, const VSAPI *vsapi) noexcept;
-    void FromExternalPelPlanes(const VSFrame *pelFrame, int pel, int hPad, int vPad, const VSAPI *vsapi);
+    void FromExternalPlane(const VSFrame *planeFrame, int channels, int hPad, int vPad, int tailGuardLines, const VSAPI *vsapi) noexcept;
+    void FromExternalPelPlanes(const VSFrame *pelFrame, int channels, int pel, int hPad, int vPad, const VSAPI *vsapi);
 
-    template<typename PixelType>
+    template<typename PixelType, int C>
     void SetExtPel2(const VSFrame *pelFrame, int plane, const VSAPI *vsapi);
 
-    template<typename PixelType>
+    template<typename PixelType, int C>
     void SetExtPel4(const VSFrame *pelFrame, int plane, const VSAPI *vsapi);
 
-    template<typename PixelType>
+    template<typename PixelType, int C>
     void PadPlaneData(int plane) noexcept;
 };
 
 class FramePyramidLevel {
 public:
-    PyramidPlane planes[3] = {};
+    PyramidPlane planes[2] = {}; // luma, and chroma with U and V interleaved
 };
 
 class FramePyramid {
@@ -189,6 +231,8 @@ public:
 
     int bitsPerSample = -1;
 
+    [[nodiscard]] int NumPlanes() const noexcept { return chroma ? 2 : 1; } // of each level
+
 private:
     const VSFrame *serializedData = nullptr;
     const VSAPI *vsapi;
@@ -196,6 +240,8 @@ private:
     void LoadFrameData(const VSFrame *srcFrame, int maxLevel, const std::string &prefix);
     void GeneratePelPlanes(SharpParam sharp, const VSAPI *vsapi);
     void SetExternalPelPlanes(const VSFrame *srcFrame, const VSFrame *pelFrame, const VSAPI *vsapi);
+    template<typename PixelType, int C>
+    void BuildPlane(const VSFrame *srcFrame, int plane, RFilterParam rFilter, uint8_t *tempBuffer, VSCore *core) noexcept;
     void SharedInit(const VSFrame *srcFrame, int levels, int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, int hPad, int vPad, RFilterParam rFilter, int pel, VSCore *core, const VSAPI *vsapi);
 public:
     // Constructor to build from source frame with generated subpel frame, does not take ownership of srcFrame

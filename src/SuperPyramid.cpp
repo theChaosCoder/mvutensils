@@ -71,13 +71,17 @@ void CheckBlkSize(int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, in
         throw std::runtime_error("the specified overlap is incompatible with the super clip's subsampling");
 }
 
-template<typename PixelType>
+template<typename PixelType, int C>
 void PyramidPlane::CopyAndPadPlane(const VSFrame *src, int plane, int hPad, int vPad, int nBlkSizePadX, int nBlkSizePadY, int nPel, VSCore *core, const VSAPI *vsapi) noexcept {
     const VSVideoFormat *format = vsapi->getVideoFrameFormat(src);
     VSVideoFormat dstFormat = {};
     vsapi->queryVideoFormat(&dstFormat, cfGray, format->sampleType, format->bitsPerSample, 0, 0, core);
     
+    // A pixel is copied as a unit, the pair of U and V as one integer
+    using Unit = typename PixelUnit<PixelType, C>::Type;
+
     this->nPel = nPel;
+    nChannels = C;
     nRealWidth = vsapi->getFrameWidth(src, plane);
     nRealHeight = vsapi->getFrameHeight(src, plane);
     nWidth = nRealWidth + nBlkSizePadX;
@@ -89,26 +93,33 @@ void PyramidPlane::CopyAndPadPlane(const VSFrame *src, int plane, int hPad, int 
     nHPaddingPel = nHPadding;
     nVPaddingPel = nVPadding;
 
-    VSFrame *dst = vsapi->newVideoFrame(&dstFormat, nPaddedWidth, nPaddedHeight * nPel * nPel + kLevel0GatherGuardLines, nullptr, core);
+    VSFrame *dst = vsapi->newVideoFrame(&dstFormat, nPaddedWidth * C, nPaddedHeight * nPel * nPel + kLevel0GatherGuardLines, nullptr, core);
     storage = dst;
     nPitch = vsapi->getStride(dst, 0);
     subPelPlaneOffset = nPitch * nPaddedHeight;
-    nOffsetPadding = nPitch * nVPadding + nHPadding * sizeof(PixelType);
+    nOffsetPadding = nPitch * nVPadding + nHPadding * sizeof(Unit);
 
-    const PixelType *srcP  = reinterpret_cast<const PixelType *>(vsapi->getReadPtr(src, plane));
-    PixelType *dstP = reinterpret_cast<PixelType *>(vsapi->getWritePtr(dst, 0));
+    const PixelType *srcP = reinterpret_cast<const PixelType *>(vsapi->getReadPtr(src, plane));
+    [[maybe_unused]] const PixelType *srcV = C == 1 ? nullptr : reinterpret_cast<const PixelType *>(vsapi->getReadPtr(src, plane + 1));
+    Unit *dstP = reinterpret_cast<Unit *>(vsapi->getWritePtr(dst, 0));
     ptrdiff_t srcPitch = vsapi->getStride(src, plane) / sizeof(PixelType);
-    ptrdiff_t dstPitch = nPitch / sizeof(PixelType);
+    [[maybe_unused]] ptrdiff_t srcPitchV = C == 1 ? 0 : vsapi->getStride(src, plane + 1) / sizeof(PixelType);
+    ptrdiff_t dstPitch = nPitch / sizeof(Unit);
 
     // Copy frame data and pad sides by extending the edges
     dstP += dstPitch * vPad;
 
     for (int h = 0; h < nRealHeight; h++) {
-        PixelType padValueLeft = srcP[0];
+        if constexpr (C == 1) {
+            memcpy(dstP + hPad, srcP, nRealWidth * sizeof(PixelType));
+        } else {
+            WeaveRow<PixelType>(dstP + hPad, srcP, srcV, nRealWidth);
+            srcV += srcPitchV;
+        }
+        Unit padValueLeft = dstP[hPad];
         for (int w = 0; w < hPad; w++)
             dstP[w] = padValueLeft;
-        memcpy(dstP + hPad, srcP, nRealWidth * sizeof(PixelType));
-        PixelType padValueRight = srcP[nRealWidth - 1];
+        Unit padValueRight = dstP[hPad + nRealWidth - 1];
         for (int w = nRealWidth + hPad; w < nPaddedWidth; w++)
             dstP[w] = padValueRight;
         srcP += srcPitch;
@@ -116,14 +127,14 @@ void PyramidPlane::CopyAndPadPlane(const VSFrame *src, int plane, int hPad, int 
     }
 
     // Top and bottom padding by copying the first and last actual image line that's already been extended horizontally
-    const PixelType *dstPLastLine = dstP - dstPitch;
+    const Unit *dstPLastLine = dstP - dstPitch;
     for (int h = 0; h < vPad + nBlkSizePadY; h++) {
         memcpy(dstP, dstPLastLine, nPitch);
         dstP += dstPitch;
     }
 
-    dstP = reinterpret_cast<PixelType *>(vsapi->getWritePtr(dst, 0));
-    const PixelType *dstPFirstLine = dstP + dstPitch * vPad;
+    dstP = reinterpret_cast<Unit *>(vsapi->getWritePtr(dst, 0));
+    const Unit *dstPFirstLine = dstP + dstPitch * vPad;
     for (int h = 0; h < vPad; h++) {
         memcpy(dstP, dstPFirstLine, nPitch);
         dstP += dstPitch;
@@ -133,7 +144,7 @@ void PyramidPlane::CopyAndPadPlane(const VSFrame *src, int plane, int hPad, int 
         pPlane[p] = vsapi->getWritePtr(dst, 0) + p * subPelPlaneOffset;
 }
 
-template <typename PixelType>
+template <typename PixelType, int C>
 static void RB2F_C(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTRICT pSrc8, ptrdiff_t nDstPitch,
     ptrdiff_t nSrcPitch, int nWidth, int nHeight) noexcept {
     PixelType *pDst = (PixelType *)pDst8;
@@ -144,18 +155,51 @@ static void RB2F_C(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTRICT pSrc
 
     for (int y = 0; y < nHeight; y++) {
         for (int x = 0; x < nWidth; x++)
-            pDst[x] = ShiftDivide<2, 2>(pSrc[x * 2] + pSrc[x * 2 + 1]
-                + pSrc[x * 2 + nSrcPitch + 1] + pSrc[x * 2 + nSrcPitch]);
+            for (int c = 0; c < C; c++)
+                pDst[x * C + c] = ShiftDivide<2, 2>(pSrc[x * 2 * C + c] + pSrc[(x * 2 + 1) * C + c]
+                    + pSrc[(x * 2 + 1) * C + c + nSrcPitch] + pSrc[x * 2 * C + c + nSrcPitch]);
 
         pDst += nDstPitch;
         pSrc += nSrcPitch * 2;
     }
 }
 
+// The horizontal half of RB2BilinearFiltered (or RB2Cubic) for interleaved chroma. The pixels of even and of odd columns are split,
+// as units, into two rows of nWidth pixels; the filter's taps are then samples of these rows at i and one pixel left or right of it,
+// so U and V needn't be told apart
+template <typename PixelType, bool cubic>
+static void ReduceRowPairs(PixelType *MVU_RESTRICT dstRow, const PixelType *MVU_RESTRICT src, PixelType *MVU_RESTRICT scratch, int nWidth) noexcept {
+    using Pair = typename PixelUnit<PixelType, 2>::Type;
+    PixelType *MVU_RESTRICT even = scratch, *MVU_RESTRICT odd = scratch + nWidth * 2;
+    for (int x = 0; x < nWidth; x++) {
+        reinterpret_cast<Pair *>(even)[x] = reinterpret_cast<const Pair *>(src)[x * 2];
+        reinterpret_cast<Pair *>(odd)[x] = reinterpret_cast<const Pair *>(src)[x * 2 + 1];
+    }
+    auto average = [&](int i) { return cubic ? AveragePixels(even[i], odd[i]) : static_cast<PixelType>(ShiftDivide<1, 1>(even[i] + odd[i])); };
+    const int last = (nWidth - 1) * 2;
+    for (int c = 0; c < 2; c++)
+        dstRow[c] = average(c);
+    if constexpr (cubic) {
+        using TempStorage = std::conditional_t<std::is_integral_v<PixelType>, int, float>;
+        for (int i = 2; i < last; i++) {
+            TempStorage m0 = even[i - 2], m1 = odd[i - 2], m2 = even[i], m3 = odd[i], m4 = even[i + 2], m5 = odd[i + 2];
+            m2 = (m2 + m3) * 10;
+            m1 = (m1 + m4) * 5;
+            m0 += m5 + m2 + m1;
+            dstRow[i] = ShiftDivide<5, 16>(m0);
+        }
+    } else {
+        for (int i = 2; i < last; i++)
+            dstRow[i] = ShiftDivide<3, 4>(odd[i - 2] + (even[i] + odd[i]) * 3 + even[i + 2]);
+    }
+    for (int i = last; i < last + 2; i++)
+        dstRow[i] = average(i);
+}
+
 // separable BilinearFiltered with 1/8, 3/8, 3/8, 1/8 filter for smoothing and anti-aliasing
 // interleaves vertical and horizontal downscaling row by row using tempBuffer as scratch
-// tempBuffer must point to at least nWidth * 8 * sizeof(PixelType) bytes
-template <typename PixelType>
+// tempBuffer must point to at least nWidth * 8 * sizeof(PixelType) bytes for interleaved chroma, a quarter of it for luma
+template <typename PixelType, int C>
 static void RB2BilinearFiltered(uint8_t *pDst, const uint8_t * MVU_RESTRICT pSrc, ptrdiff_t nDstPitch,
     ptrdiff_t nSrcPitch, int nWidth, int nHeight, uint8_t * MVU_RESTRICT tempBuffer) noexcept {
 
@@ -166,7 +210,7 @@ static void RB2BilinearFiltered(uint8_t *pDst, const uint8_t * MVU_RESTRICT pSrc
     nDstPitch /= sizeof(PixelType);
     nSrcPitch /= sizeof(PixelType);
 
-    const int srcWidth2 = nWidth * 2;
+    const int srcWidth2 = nWidth * 2 * C;
 
     for (int y = 0; y < nHeight; y++) {
         const PixelType *row = src + y * 2 * nSrcPitch;
@@ -185,19 +229,26 @@ static void RB2BilinearFiltered(uint8_t *pDst, const uint8_t * MVU_RESTRICT pSrc
         // Horizontal filter: reduce tmp from srcWidth2 to nWidth, write to dst row y
         PixelType *dstRow = dst + y * nDstPitch;
 
-        dstRow[0] = ShiftDivide<1, 1>(tmp[0] + tmp[1]);
+        auto reduceRow = [nWidth](PixelType *MVU_RESTRICT dstRow, const PixelType *MVU_RESTRICT tmp) {
+            dstRow[0] = ShiftDivide<1, 1>(tmp[0] + tmp[1]);
 
-        for (int x = 1; x < nWidth - 1; x++)
-            dstRow[x] = ShiftDivide<3, 4>(tmp[x * 2 - 1] + (tmp[x * 2] + tmp[x * 2 + 1]) * 3 + tmp[x * 2 + 2]);
+            for (int x = 1; x < nWidth - 1; x++)
+                dstRow[x] = ShiftDivide<3, 4>(tmp[x * 2 - 1] + (tmp[x * 2] + tmp[x * 2 + 1]) * 3 + tmp[x * 2 + 2]);
 
-        dstRow[nWidth - 1] = ShiftDivide<1, 1>(tmp[(nWidth - 1) * 2] + tmp[(nWidth - 1) * 2 + 1]);
+            dstRow[nWidth - 1] = ShiftDivide<1, 1>(tmp[(nWidth - 1) * 2] + tmp[(nWidth - 1) * 2 + 1]);
+        };
+        if constexpr (C == 1) {
+            reduceRow(dstRow, tmp);
+        } else {
+            ReduceRowPairs<PixelType, false>(dstRow, tmp, tmp + srcWidth2, nWidth);
+        }
     }
 }
 
 // separable filtered cubic with 1/32, 5/32, 10/32, 10/32, 5/32, 1/32 filter for smoothing and anti-aliasing
 // interleaves vertical and horizontal downscaling row by row using tempBuffer as scratch
-// tempBuffer must point to at least nWidth * 8 * sizeof(PixelType) bytes
-template <typename PixelType>
+// tempBuffer must point to at least nWidth * 8 * sizeof(PixelType) bytes for interleaved chroma, a quarter of it for luma
+template <typename PixelType, int C>
 static void RB2Cubic(uint8_t *pDst, const uint8_t *pSrc, ptrdiff_t nDstPitch,
     ptrdiff_t nSrcPitch, int nWidth, int nHeight, uint8_t *MVU_RESTRICT tempBuffer) noexcept {
 
@@ -210,7 +261,7 @@ static void RB2Cubic(uint8_t *pDst, const uint8_t *pSrc, ptrdiff_t nDstPitch,
 
     using TempStorage = std::conditional_t<std::is_integral_v<PixelType>, int, float>;
 
-    const int srcWidth2 = nWidth * 2;
+    const int srcWidth2 = nWidth * 2 * C;
 
     for (int y = 0; y < nHeight; y++) {
         const PixelType *row = src + y * 2 * nSrcPitch;
@@ -240,23 +291,30 @@ static void RB2Cubic(uint8_t *pDst, const uint8_t *pSrc, ptrdiff_t nDstPitch,
         // Horizontal filter: reduce tmp from srcWidth2 to nWidth, write to dst row y
         PixelType *dstRow = dst + y * nDstPitch;
 
-        dstRow[0] = AveragePixels(tmp[0], tmp[1]);
+        auto reduceRow = [nWidth](PixelType *MVU_RESTRICT dstRow, const PixelType *MVU_RESTRICT tmp) {
+            dstRow[0] = AveragePixels(tmp[0], tmp[1]);
 
-        for (int x = 1; x < nWidth - 1; x++) {
-            TempStorage m0 = tmp[x * 2 - 2];
-            TempStorage m1 = tmp[x * 2 - 1];
-            TempStorage m2 = tmp[x * 2];
-            TempStorage m3 = tmp[x * 2 + 1];
-            TempStorage m4 = tmp[x * 2 + 2];
-            TempStorage m5 = tmp[x * 2 + 3];
+            for (int x = 1; x < nWidth - 1; x++) {
+                TempStorage m0 = tmp[x * 2 - 2];
+                TempStorage m1 = tmp[x * 2 - 1];
+                TempStorage m2 = tmp[x * 2];
+                TempStorage m3 = tmp[x * 2 + 1];
+                TempStorage m4 = tmp[x * 2 + 2];
+                TempStorage m5 = tmp[x * 2 + 3];
 
-            m2 = (m2 + m3) * 10;
-            m1 = (m1 + m4) * 5;
-            m0 += m5 + m2 + m1;
-            dstRow[x] = ShiftDivide<5, 16>(m0);
+                m2 = (m2 + m3) * 10;
+                m1 = (m1 + m4) * 5;
+                m0 += m5 + m2 + m1;
+                dstRow[x] = ShiftDivide<5, 16>(m0);
+            }
+
+            dstRow[nWidth - 1] = AveragePixels(tmp[(nWidth - 1) * 2], tmp[(nWidth - 1) * 2 + 1]);
+        };
+        if constexpr (C == 1) {
+            reduceRow(dstRow, tmp);
+        } else {
+            ReduceRowPairs<PixelType, true>(dstRow, tmp, tmp + srcWidth2, nWidth);
         }
-
-        dstRow[nWidth - 1] = AveragePixels(tmp[(nWidth - 1) * 2], tmp[(nWidth - 1) * 2 + 1]);
     }
 }
 
@@ -274,8 +332,9 @@ int BlockAlignedDimension(int size, int blkSize, int overlap) noexcept {
     return (size_B < size) ? size_B + step : size;
 }
 
-template<typename PixelType>
+template<typename PixelType, int C>
 void PyramidPlane::ReducePlane(const PyramidPlane &src, int xRatioUV, int yRatioUV, RFilterParam rFilter, uint8_t *tempBuffer, VSCore *core, const VSAPI *vsapi) noexcept {
+    nChannels = C;
     nVPadding = src.nVPadding;
     nHPadding = src.nHPadding;
 
@@ -291,26 +350,26 @@ void PyramidPlane::ReducePlane(const PyramidPlane &src, int xRatioUV, int yRatio
     nPaddedWidth = nWidth + 2 * nHPadding;
     nPaddedHeight = nHeight + 2 * nVPadding;
 
-    VSFrame *dst = vsapi->newVideoFrame(vsapi->getVideoFrameFormat(src.storage), nPaddedWidth, nPaddedHeight, nullptr, core);
+    VSFrame *dst = vsapi->newVideoFrame(vsapi->getVideoFrameFormat(src.storage), nPaddedWidth * C, nPaddedHeight, nullptr, core);
     storage = dst;
     uint8_t *dstP = vsapi->getWritePtr(dst, 0);
     pPlane[0] = dstP;
     nPitch = vsapi->getStride(dst, 0);
-    nOffsetPadding = nPitch * nVPadding + nHPadding * sizeof(PixelType);
+    nOffsetPadding = nPitch * nVPadding + nHPadding * sizeof(PixelType) * C;
 
     if (rFilter == RFilterParam::Simple) {
-        RB2F_C<PixelType>(dstP + nOffsetPadding, src.pPlane[0] + src.nOffsetPadding, nPitch, src.nPitch, nWidth, nHeight);
+        RB2F_C<PixelType, C>(dstP + nOffsetPadding, src.pPlane[0] + src.nOffsetPadding, nPitch, src.nPitch, nWidth, nHeight);
     } else if (rFilter == RFilterParam::Bilinear) {
-        RB2BilinearFiltered<PixelType>(dstP + nOffsetPadding, src.pPlane[0] + src.nOffsetPadding, nPitch, src.nPitch, nWidth, nHeight, tempBuffer);
+        RB2BilinearFiltered<PixelType, C>(dstP + nOffsetPadding, src.pPlane[0] + src.nOffsetPadding, nPitch, src.nPitch, nWidth, nHeight, tempBuffer);
     } else if (rFilter == RFilterParam::Cubic) {
-        RB2Cubic<PixelType>(dstP + nOffsetPadding, src.pPlane[0] + src.nOffsetPadding, nPitch, src.nPitch, nWidth, nHeight, tempBuffer);
+        RB2Cubic<PixelType, C>(dstP + nOffsetPadding, src.pPlane[0] + src.nOffsetPadding, nPitch, src.nPitch, nWidth, nHeight, tempBuffer);
     }
 
-    PadPlaneData<PixelType>(0);
+    PadPlaneData<PixelType, C>(0);
 }
 
 
-template <typename PixelType>
+template <typename PixelType, int C>
 static void VerticalBilinear(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTRICT pSrc8,
     ptrdiff_t nPitch, int nWidth, int nHeight, [[maybe_unused]] int bitsPerSample) noexcept {
     PixelType *pDst = (PixelType *)pDst8;
@@ -319,18 +378,18 @@ static void VerticalBilinear(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RES
     nPitch /= sizeof(PixelType);
 
     for (int j = 0; j < nHeight - 1; j++) {
-        for (int i = 0; i < nWidth; i++)
+        for (int i = 0; i < nWidth * C; i++)
             pDst[i] = AveragePixels(pSrc[i], pSrc[i + nPitch]);
         pDst += nPitch;
         pSrc += nPitch;
     }
     /* last row */
-    for (int i = 0; i < nWidth; i++)
+    for (int i = 0; i < nWidth * C; i++)
         pDst[i] = pSrc[i];
 }
 
 
-template <typename PixelType>
+template <typename PixelType, int C>
 static void HorizontalBilinear(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTRICT pSrc8,
     ptrdiff_t nPitch, int nWidth, int nHeight, [[maybe_unused]] int bitsPerSample) noexcept {
     PixelType *pDst = (PixelType *)pDst8;
@@ -339,17 +398,18 @@ static void HorizontalBilinear(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_R
     nPitch /= sizeof(PixelType);
 
     for (int j = 0; j < nHeight; j++) {
-        for (int i = 0; i < nWidth - 1; i++)
-            pDst[i] = AveragePixels(pSrc[i], pSrc[i + 1]);
+        for (int i = 0; i < (nWidth - 1) * C; i++)
+            pDst[i] = AveragePixels(pSrc[i], pSrc[i + C]);
 
-        pDst[nWidth - 1] = pSrc[nWidth - 1];
+        for (int i = (nWidth - 1) * C; i < nWidth * C; i++)
+            pDst[i] = pSrc[i];
         pDst += nPitch;
         pSrc += nPitch;
     }
 }
 
 
-template <typename PixelType>
+template <typename PixelType, int C>
 static void DiagonalBilinear(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTRICT pSrc8,
     ptrdiff_t nPitch, int nWidth, int nHeight, [[maybe_unused]] int bitsPerSample) noexcept {
     PixelType *pDst = (PixelType *)pDst8;
@@ -358,25 +418,27 @@ static void DiagonalBilinear(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RES
     nPitch /= sizeof(PixelType);
 
     for (int j = 0; j < nHeight - 1; j++) {
-        for (int i = 0; i < nWidth - 1; i++)
-            pDst[i] = AveragePixels(pSrc[i], pSrc[i + 1], pSrc[i + nPitch], pSrc[i + nPitch + 1]);
+        for (int i = 0; i < (nWidth - 1) * C; i++)
+            pDst[i] = AveragePixels(pSrc[i], pSrc[i + C], pSrc[i + nPitch], pSrc[i + nPitch + C]);
 
-        pDst[nWidth - 1] = AveragePixels(pSrc[nWidth - 1], pSrc[nWidth + nPitch - 1]);
+        for (int i = (nWidth - 1) * C; i < nWidth * C; i++)
+            pDst[i] = AveragePixels(pSrc[i], pSrc[i + nPitch]);
         pDst += nPitch;
         pSrc += nPitch;
     }
-    for (int i = 0; i < nWidth - 1; i++)
-        pDst[i] = AveragePixels(pSrc[i], pSrc[i + 1]);
-    pDst[nWidth - 1] = pSrc[nWidth - 1];
+    for (int i = 0; i < (nWidth - 1) * C; i++)
+        pDst[i] = AveragePixels(pSrc[i], pSrc[i + C]);
+    for (int i = (nWidth - 1) * C; i < nWidth * C; i++)
+        pDst[i] = pSrc[i];
 }
 
 // so called Wiener interpolation. (sharp, similar to Lanczos ?)
 // invarint simplified, 6 taps. Weights: (1, -5, 20, 20, -5, 1)/32
-template <typename PixelType>
+template <typename PixelType, int C>
 static void VerticalWiener(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTRICT pSrc8,
     ptrdiff_t nPitch, int nWidth, int nHeight, int bitsPerSample) noexcept {
     if (nHeight < 7) // no row is far enough from the edges for 6 taps, and those near them are averages
-        return VerticalBilinear<PixelType>(pDst8, pSrc8, nPitch, nWidth, nHeight, bitsPerSample);
+        return VerticalBilinear<PixelType, C>(pDst8, pSrc8, nPitch, nWidth, nHeight, bitsPerSample);
 
     PixelType *pDst = (PixelType *)pDst8;
     PixelType *pSrc = (PixelType *)pSrc8;
@@ -388,13 +450,13 @@ static void VerticalWiener(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTR
     int pixelMax = PixelMaxValue<PixelType>(bitsPerSample);
 
     for (int j = 0; j < 2; j++) {
-        for (int i = 0; i < nWidth; i++)
+        for (int i = 0; i < nWidth * C; i++)
             pDst[i] = AveragePixels(pSrc[i], pSrc[i + nPitch]);
         pDst += nPitch;
         pSrc += nPitch;
     }
     for (int j = 2; j < nHeight - 4; j++) {
-        for (int i = 0; i < nWidth; i++) {
+        for (int i = 0; i < nWidth * C; i++) {
             TempStorage m0 = pSrc[i - nPitch * 2];
             TempStorage m1 = pSrc[i - nPitch];
             TempStorage m2 = pSrc[i];
@@ -416,7 +478,7 @@ static void VerticalWiener(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTR
         pSrc += nPitch;
     }
     for (intptr_t j = nHeight - 4; j < nHeight - 1; j++) {
-        for (intptr_t i = 0; i < nWidth; i++) {
+        for (intptr_t i = 0; i < nWidth * C; i++) {
             pDst[i] = AveragePixels(pSrc[i], pSrc[i + nPitch]);
         }
 
@@ -424,16 +486,16 @@ static void VerticalWiener(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTR
         pSrc += nPitch;
     }
     /* last row */
-    for (int i = 0; i < nWidth; i++)
+    for (int i = 0; i < nWidth * C; i++)
         pDst[i] = pSrc[i];
 }
 
 
-template <typename PixelType>
+template <typename PixelType, int C>
 static void HorizontalWiener(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTRICT pSrc8,
     ptrdiff_t nPitch, int nWidth, int nHeight, int bitsPerSample) noexcept {
     if (nWidth < 7) // see VerticalWiener
-        return HorizontalBilinear<PixelType>(pDst8, pSrc8, nPitch, nWidth, nHeight, bitsPerSample);
+        return HorizontalBilinear<PixelType, C>(pDst8, pSrc8, nPitch, nWidth, nHeight, bitsPerSample);
 
     PixelType *pDst = (PixelType *)pDst8;
     PixelType *pSrc = (PixelType *)pSrc8;
@@ -445,16 +507,16 @@ static void HorizontalWiener(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RES
     int pixelMax = PixelMaxValue<PixelType>(bitsPerSample);
 
     for (int j = 0; j < nHeight; j++) {
-        pDst[0] = AveragePixels(pSrc[0], pSrc[1]);
-        pDst[1] = AveragePixels(pSrc[1], pSrc[2]);
+        for (int i = 0; i < 2 * C; i++)
+            pDst[i] = AveragePixels(pSrc[i], pSrc[i + C]);
 
-        for (int i = 2; i < nWidth - 4; i++) {
-            TempStorage m0 = pSrc[i - 2];
-            TempStorage m1 = pSrc[i - 1];
+        for (int i = 2 * C; i < (nWidth - 4) * C; i++) {
+            TempStorage m0 = pSrc[i - 2 * C];
+            TempStorage m1 = pSrc[i - C];
             TempStorage m2 = pSrc[i];
-            TempStorage m3 = pSrc[i + 1];
-            TempStorage m4 = pSrc[i + 2];
-            TempStorage m5 = pSrc[i + 3];
+            TempStorage m3 = pSrc[i + C];
+            TempStorage m4 = pSrc[i + 2 * C];
+            TempStorage m5 = pSrc[i + 3 * C];
 
             m2 = (m2 + m3) * 4;
 
@@ -467,10 +529,11 @@ static void HorizontalWiener(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RES
             pDst[i] = ClampIntToRange(m0, pixelMax);
         }
 
-        for (intptr_t i = nWidth - 4; i < nWidth - 1; i++)
-            pDst[i] = AveragePixels(pSrc[i], pSrc[i + 1]);
+        for (intptr_t i = (nWidth - 4) * C; i < (nWidth - 1) * C; i++)
+            pDst[i] = AveragePixels(pSrc[i], pSrc[i + C]);
 
-        pDst[nWidth - 1] = pSrc[nWidth - 1];
+        for (intptr_t i = (nWidth - 1) * C; i < nWidth * C; i++)
+            pDst[i] = pSrc[i];
         pDst += nPitch;
         pSrc += nPitch;
     }
@@ -478,11 +541,11 @@ static void HorizontalWiener(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RES
 
 
 // bicubic (Catmull-Rom 4 taps interpolation)
-template <typename PixelType>
+template <typename PixelType, int C>
 static void VerticalBicubic(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTRICT pSrc8,
     ptrdiff_t nPitch, int nWidth, int nHeight, int bitsPerSample) noexcept {
     if (nHeight < 5) // see VerticalWiener
-        return VerticalBilinear<PixelType>(pDst8, pSrc8, nPitch, nWidth, nHeight, bitsPerSample);
+        return VerticalBilinear<PixelType, C>(pDst8, pSrc8, nPitch, nWidth, nHeight, bitsPerSample);
 
     PixelType *pDst = (PixelType *)pDst8;
     PixelType *pSrc = (PixelType *)pSrc8;
@@ -492,20 +555,20 @@ static void VerticalBicubic(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_REST
     int pixelMax = PixelMaxValue<PixelType>(bitsPerSample);
 
     for (int j = 0; j < 1; j++) {
-        for (int i = 0; i < nWidth; i++)
+        for (int i = 0; i < nWidth * C; i++)
             pDst[i] = AveragePixels(pSrc[i], pSrc[i + nPitch]);
         pDst += nPitch;
         pSrc += nPitch;
     }
     for (int j = 1; j < nHeight - 3; j++) {
-        for (int i = 0; i < nWidth; i++) {
+        for (int i = 0; i < nWidth * C; i++) {
             pDst[i] = ClampIntToRange(ShiftDivide<4, 8>(-pSrc[i - nPitch] - pSrc[i + nPitch * 2] + (pSrc[i] + pSrc[i + nPitch]) * 9), pixelMax);
         }
         pDst += nPitch;
         pSrc += nPitch;
     }
     for (intptr_t j = nHeight - 3; j < nHeight - 1; j++) {
-        for (int i = 0; i < nWidth; i++) {
+        for (int i = 0; i < nWidth * C; i++) {
             pDst[i] = AveragePixels(pSrc[i], pSrc[i + nPitch]);
         }
 
@@ -513,12 +576,12 @@ static void VerticalBicubic(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_REST
         pSrc += nPitch;
     }
     /* last row */
-    for (int i = 0; i < nWidth; i++)
+    for (int i = 0; i < nWidth * C; i++)
         pDst[i] = pSrc[i];
 }
 
 
-template <typename PixelType>
+template <typename PixelType, int C>
 static void HorizontalBicubic(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RESTRICT pSrc8,
     ptrdiff_t nPitch, int nWidth, int nHeight, int bitsPerSample) noexcept {
     PixelType *pDst = (PixelType *)pDst8;
@@ -529,20 +592,22 @@ static void HorizontalBicubic(uint8_t *MVU_RESTRICT pDst8, const uint8_t *MVU_RE
     int pixelMax = PixelMaxValue<PixelType>(bitsPerSample);
 
     for (int j = 0; j < nHeight; j++) {
-        pDst[0] = AveragePixels(pSrc[0], pSrc[1]);
-        for (int i = 1; i < nWidth - 3; i++) {
-            pDst[i] = ClampIntToRange(ShiftDivide<4, 8>(-(pSrc[i - 1] + pSrc[i + 2]) + (pSrc[i] + pSrc[i + 1]) * 9), pixelMax);
+        for (int i = 0; i < C; i++)
+            pDst[i] = AveragePixels(pSrc[i], pSrc[i + C]);
+        for (int i = C; i < (nWidth - 3) * C; i++) {
+            pDst[i] = ClampIntToRange(ShiftDivide<4, 8>(-(pSrc[i - C] + pSrc[i + 2 * C]) + (pSrc[i] + pSrc[i + C]) * 9), pixelMax);
         }
-        for (intptr_t i = nWidth - 3; i < nWidth - 1; i++)
-            pDst[i] = AveragePixels(pSrc[i], pSrc[i + 1]);
+        for (intptr_t i = (nWidth - 3) * C; i < (nWidth - 1) * C; i++)
+            pDst[i] = AveragePixels(pSrc[i], pSrc[i + C]);
 
-        pDst[nWidth - 1] = pSrc[nWidth - 1];
+        for (intptr_t i = (nWidth - 1) * C; i < nWidth * C; i++)
+            pDst[i] = pSrc[i];
         pDst += nPitch;
         pSrc += nPitch;
     }
 }
 
-template <typename PixelType>
+template <typename PixelType, int C>
 static void GeneratePelQuarters(uint8_t *MVU_RESTRICT const P[16], ptrdiff_t nPitch, int nWidth, int nHeight) noexcept {
     const ptrdiff_t pp = nPitch / static_cast<ptrdiff_t>(sizeof(PixelType));
     auto row = [&](int i, int y) { return reinterpret_cast<PixelType *>(P[i] + static_cast<size_t>(y) * nPitch); };
@@ -550,58 +615,62 @@ static void GeneratePelQuarters(uint8_t *MVU_RESTRICT const P[16], ptrdiff_t nPi
     // The samples 3/4 of a pixel right (down) take the next column's (row's) full-pel samples, which the
     // last column (row) repeats, as the padding would go on. No vector the search allows reaches them;
     // they are filled so that no sample of the planes is left undefined
-    const int last = nWidth - 1;
+    const int nSamples = nWidth * C, last = nSamples - C;
     for (int y = 0; y < nHeight; y++) {
         const PixelType *p0 = row(0, y), *p2 = row(2, y), *p8 = row(8, y), *p10 = row(10, y);
         PixelType *d1 = row(1, y), *d9 = row(9, y), *d4 = row(4, y), *d6 = row(6, y);
         PixelType *d5 = row(5, y), *d3 = row(3, y), *d11 = row(11, y), *d7 = row(7, y);
         PixelType *d12 = row(12, y), *d14 = row(14, y), *d13 = row(13, y), *d15 = row(15, y);
 
-        for (int x = 0; x < nWidth; x++) {
+        for (int x = 0; x < nSamples; x++) {
             d1[x] = AveragePixels(p0[x], p2[x]);
             d9[x] = AveragePixels(p8[x], p10[x]);
             d4[x] = AveragePixels(p0[x], p8[x]);
             d6[x] = AveragePixels(p2[x], p10[x]);
         }
-        for (int x = 0; x < nWidth; x++)
+        for (int x = 0; x < nSamples; x++)
             d5[x] = AveragePixels(d4[x], d6[x]);
         for (int x = 0; x < last; x++) {
-            d3[x] = AveragePixels(p0[x + 1], p2[x]);
-            d11[x] = AveragePixels(p8[x + 1], p10[x]);
-            d7[x] = AveragePixels(d4[x + 1], d6[x]);
+            d3[x] = AveragePixels(p0[x + C], p2[x]);
+            d11[x] = AveragePixels(p8[x + C], p10[x]);
+            d7[x] = AveragePixels(d4[x + C], d6[x]);
         }
-        d3[last] = AveragePixels(p0[last], p2[last]);
-        d11[last] = AveragePixels(p8[last], p10[last]);
-        d7[last] = AveragePixels(d4[last], d6[last]);
+        for (int x = last; x < nSamples; x++) {
+            d3[x] = AveragePixels(p0[x], p2[x]);
+            d11[x] = AveragePixels(p8[x], p10[x]);
+            d7[x] = AveragePixels(d4[x], d6[x]);
+        }
         const PixelType *p0n = y < nHeight - 1 ? p0 + pp : p0, *p2n = y < nHeight - 1 ? p2 + pp : p2;
-        for (int x = 0; x < nWidth; x++) {
+        for (int x = 0; x < nSamples; x++) {
             d12[x] = AveragePixels(p0n[x], p8[x]);
             d14[x] = AveragePixels(p2n[x], p10[x]);
         }
-        for (int x = 0; x < nWidth; x++)
+        for (int x = 0; x < nSamples; x++)
             d13[x] = AveragePixels(d12[x], d14[x]);
         for (int x = 0; x < last; x++)
-            d15[x] = AveragePixels(d12[x + 1], d14[x]);
-        d15[last] = AveragePixels(d12[last], d14[last]);
+            d15[x] = AveragePixels(d12[x + C], d14[x]);
+        for (int x = last; x < nSamples; x++) {
+            d15[x] = AveragePixels(d12[x], d14[x]);
+        }
     }
 }
 
-template<typename PixelType>
+template<typename PixelType, int C>
 void PyramidPlane::GeneratePelPlanes(SharpParam sharp, const VSAPI *vsapi) noexcept {
     using RefineFunction = void (*)(uint8_t *pDst, const uint8_t *pSrc, ptrdiff_t nPitch, int nWidth, int nHeight, int bitsPerSample);
 
     RefineFunction refine[3];
 
     if (sharp == SharpParam::Bilinear) {
-        refine[0] = HorizontalBilinear<PixelType>;
-        refine[1] = VerticalBilinear<PixelType>;
-        refine[2] = DiagonalBilinear<PixelType>;
+        refine[0] = HorizontalBilinear<PixelType, C>;
+        refine[1] = VerticalBilinear<PixelType, C>;
+        refine[2] = DiagonalBilinear<PixelType, C>;
     } else if (sharp == SharpParam::Bicubic) {
-        refine[0] = refine[2] = HorizontalBicubic<PixelType>;
-        refine[1] = VerticalBicubic<PixelType>;
+        refine[0] = refine[2] = HorizontalBicubic<PixelType, C>;
+        refine[1] = VerticalBicubic<PixelType, C>;
     } else { // Wiener
-        refine[0] = refine[2] = HorizontalWiener<PixelType>;
-        refine[1] = VerticalWiener<PixelType>;
+        refine[0] = refine[2] = HorizontalWiener<PixelType, C>;
+        refine[1] = VerticalWiener<PixelType, C>;
     }
 
     const uint8_t *src[3] = {};
@@ -639,7 +708,7 @@ void PyramidPlane::GeneratePelPlanes(SharpParam sharp, const VSAPI *vsapi) noexc
         for (int i = 0; i < 3; i++)
             refine[i](dst[i], src[i], nPitch, nPaddedWidth, nPaddedHeight, format->bitsPerSample);
 
-        GeneratePelQuarters<PixelType>(pPlaneW, nPitch, nPaddedWidth, nPaddedHeight);
+        GeneratePelQuarters<PixelType, C>(pPlaneW, nPitch, nPaddedWidth, nPaddedHeight);
     }
 
     nVPaddingPel = nVPadding * nPel;
@@ -647,142 +716,148 @@ void PyramidPlane::GeneratePelPlanes(SharpParam sharp, const VSAPI *vsapi) noexc
 }
 
 
-template<typename PixelType>
+template<typename PixelType, int C>
 void PyramidPlane::SetExtPel2(const VSFrame *pelFrame, int plane, const VSAPI *vsapi) {
-    const PixelType *pSrc2x = reinterpret_cast<const PixelType *>(vsapi->getReadPtr(pelFrame, plane));
-    ptrdiff_t nSrc2xPitch = vsapi->getStride(pelFrame, plane);
+    for (int c = 0; c < C; c++) {
+        const PixelType *pSrc2x = reinterpret_cast<const PixelType *>(vsapi->getReadPtr(pelFrame, plane + c));
+        ptrdiff_t nSrc2xPitch = vsapi->getStride(pelFrame, plane + c);
 
-    PixelType *pp[4] = {};
-    // This cast is allowed since we always assign pPlane[i] with a write pointer when creating the frame in the constructor
-    for (int i = 1; i < 4; i++)
-        pp[i] = (PixelType *)pPlane[i];
-    nSrc2xPitch /= sizeof(PixelType);
-    ptrdiff_t nPitchTmp = nPitch / sizeof(PixelType);
+        PixelType *pp[4] = {};
+        // This cast is allowed since we always assign pPlane[i] with a write pointer when creating the frame in the constructor
+        for (int i = 1; i < 4; i++)
+            pp[i] = (PixelType *)pPlane[i];
+        nSrc2xPitch /= sizeof(PixelType);
+        ptrdiff_t nPitchTmp = nPitch / sizeof(PixelType);
 
-    ptrdiff_t offset = nPitchTmp * nVPadding + nHPadding;
-    pp[1] += offset;
-    pp[2] += offset;
-    pp[3] += offset;
+        ptrdiff_t offset = nPitchTmp * nVPadding + nHPadding * C + c;
+        pp[1] += offset;
+        pp[2] += offset;
+        pp[3] += offset;
 
-    for (int h = 0; h < nRealHeight; h++) {
-        for (int w = 0; w < nRealWidth; w++) {
-            pp[1][w] = pSrc2x[(w << 1) + 1];
-            pp[2][w] = pSrc2x[(w << 1) + nSrc2xPitch];
-            pp[3][w] = pSrc2x[(w << 1) + nSrc2xPitch + 1];
+        for (int h = 0; h < nRealHeight; h++) {
+            for (int w = 0; w < nRealWidth; w++) {
+                pp[1][w * C] = pSrc2x[(w << 1) + 1];
+                pp[2][w * C] = pSrc2x[(w << 1) + nSrc2xPitch];
+                pp[3][w * C] = pSrc2x[(w << 1) + nSrc2xPitch + 1];
+            }
+            pp[1] += nPitchTmp;
+            pp[2] += nPitchTmp;
+            pp[3] += nPitchTmp;
+            pSrc2x += nSrc2xPitch * 2;
         }
-        pp[1] += nPitchTmp;
-        pp[2] += nPitchTmp;
-        pp[3] += nPitchTmp;
-        pSrc2x += nSrc2xPitch * 2;
     }
 
     for (int i = 1; i < 4; i++)
-        PadPlaneData<PixelType>(i);
+        PadPlaneData<PixelType, C>(i);
 }
 
 
-template<typename PixelType>
+template<typename PixelType, int C>
 void PyramidPlane::SetExtPel4(const VSFrame *pelFrame, int plane, const VSAPI *vsapi) {
-    const PixelType *pSrc2x = reinterpret_cast<const PixelType *>(vsapi->getReadPtr(pelFrame, plane));
-    ptrdiff_t nSrc2xPitch = vsapi->getStride(pelFrame, plane);
+    for (int c = 0; c < C; c++) {
+        const PixelType *pSrc2x = reinterpret_cast<const PixelType *>(vsapi->getReadPtr(pelFrame, plane + c));
+        ptrdiff_t nSrc2xPitch = vsapi->getStride(pelFrame, plane + c);
 
-    PixelType *pp[16] = {};
-    // This cast is allowed since we always assign pPlane[i] with a write pointer when creating the frame in the constructor
-    for (int i = 1; i < 16; i++)
-        pp[i] = (PixelType *)pPlane[i];
-
-    nSrc2xPitch /= sizeof(PixelType);
-    ptrdiff_t nPitchTmp = nPitch / sizeof(PixelType);
-
-    ptrdiff_t offset = nPitchTmp * nVPadding + nHPadding;
-    for (int i = 1; i < 16; i++)
-        pp[i] += offset;
-
-    for (int h = 0; h < nRealHeight; h++) {
-        for (int w = 0; w < nRealWidth; w++) {
-            pp[1][w] = pSrc2x[(w << 2) + 1];
-            pp[2][w] = pSrc2x[(w << 2) + 2];
-            pp[3][w] = pSrc2x[(w << 2) + 3];
-            pp[4][w] = pSrc2x[(w << 2) + nSrc2xPitch];
-            pp[5][w] = pSrc2x[(w << 2) + nSrc2xPitch + 1];
-            pp[6][w] = pSrc2x[(w << 2) + nSrc2xPitch + 2];
-            pp[7][w] = pSrc2x[(w << 2) + nSrc2xPitch + 3];
-            pp[8][w] = pSrc2x[(w << 2) + nSrc2xPitch * 2];
-            pp[9][w] = pSrc2x[(w << 2) + nSrc2xPitch * 2 + 1];
-            pp[10][w] = pSrc2x[(w << 2) + nSrc2xPitch * 2 + 2];
-            pp[11][w] = pSrc2x[(w << 2) + nSrc2xPitch * 2 + 3];
-            pp[12][w] = pSrc2x[(w << 2) + nSrc2xPitch * 3];
-            pp[13][w] = pSrc2x[(w << 2) + nSrc2xPitch * 3 + 1];
-            pp[14][w] = pSrc2x[(w << 2) + nSrc2xPitch * 3 + 2];
-            pp[15][w] = pSrc2x[(w << 2) + nSrc2xPitch * 3 + 3];
-        }
+        PixelType *pp[16] = {};
+        // This cast is allowed since we always assign pPlane[i] with a write pointer when creating the frame in the constructor
         for (int i = 1; i < 16; i++)
-            pp[i] += nPitchTmp;
-        pSrc2x += nSrc2xPitch * 4;
+            pp[i] = (PixelType *)pPlane[i];
+
+        nSrc2xPitch /= sizeof(PixelType);
+        ptrdiff_t nPitchTmp = nPitch / sizeof(PixelType);
+
+        ptrdiff_t offset = nPitchTmp * nVPadding + nHPadding * C + c;
+        for (int i = 1; i < 16; i++)
+            pp[i] += offset;
+
+        for (int h = 0; h < nRealHeight; h++) {
+            for (int w = 0; w < nRealWidth; w++) {
+                pp[1][w * C] = pSrc2x[(w << 2) + 1];
+                pp[2][w * C] = pSrc2x[(w << 2) + 2];
+                pp[3][w * C] = pSrc2x[(w << 2) + 3];
+                pp[4][w * C] = pSrc2x[(w << 2) + nSrc2xPitch];
+                pp[5][w * C] = pSrc2x[(w << 2) + nSrc2xPitch + 1];
+                pp[6][w * C] = pSrc2x[(w << 2) + nSrc2xPitch + 2];
+                pp[7][w * C] = pSrc2x[(w << 2) + nSrc2xPitch + 3];
+                pp[8][w * C] = pSrc2x[(w << 2) + nSrc2xPitch * 2];
+                pp[9][w * C] = pSrc2x[(w << 2) + nSrc2xPitch * 2 + 1];
+                pp[10][w * C] = pSrc2x[(w << 2) + nSrc2xPitch * 2 + 2];
+                pp[11][w * C] = pSrc2x[(w << 2) + nSrc2xPitch * 2 + 3];
+                pp[12][w * C] = pSrc2x[(w << 2) + nSrc2xPitch * 3];
+                pp[13][w * C] = pSrc2x[(w << 2) + nSrc2xPitch * 3 + 1];
+                pp[14][w * C] = pSrc2x[(w << 2) + nSrc2xPitch * 3 + 2];
+                pp[15][w * C] = pSrc2x[(w << 2) + nSrc2xPitch * 3 + 3];
+            }
+            for (int i = 1; i < 16; i++)
+                pp[i] += nPitchTmp;
+            pSrc2x += nSrc2xPitch * 4;
+        }
     }
 
     for (int i = 1; i < 16; i++)
-        PadPlaneData<PixelType>(i);
+        PadPlaneData<PixelType, C>(i);
 }
 
 
-template<typename PixelType>
+template<typename PixelType, int C>
 void PyramidPlane::SetExternalPelPlanes(const VSFrame *pelFrame, int plane, const VSAPI *vsapi) {
     if (nPel == 2) {
-        SetExtPel2<PixelType>(pelFrame, plane, vsapi);
+        SetExtPel2<PixelType, C>(pelFrame, plane, vsapi);
     } else if (nPel == 4) {
-        SetExtPel4<PixelType>(pelFrame, plane, vsapi);
+        SetExtPel4<PixelType, C>(pelFrame, plane, vsapi);
     }
 
     nVPaddingPel = nVPadding * nPel;
     nHPaddingPel = nHPadding * nPel;
 }
 
-template<typename PixelType>
+template<typename PixelType, int C>
 void PyramidPlane::PadPlaneData(int plane) noexcept {
-    PixelType *dstP = (PixelType *)(pPlane[plane]);
-    ptrdiff_t nUsedPich = nPitch / sizeof(PixelType);
+    using Unit = typename PixelUnit<PixelType, C>::Type;
+    Unit *dstP = (Unit *)(pPlane[plane]);
+    ptrdiff_t nUsedPich = nPitch / sizeof(Unit);
 
     // Pad sides by extending the edges
     dstP += nUsedPich * nVPadding;
 
     for (int h = 0; h < nRealHeight; h++) {
-        PixelType padValueLeft = dstP[nHPadding];
+        Unit padValueLeft = dstP[nHPadding];
         for (int w = 0; w < nHPadding; w++)
             dstP[w] = padValueLeft;
-        PixelType padValueRight = dstP[nHPadding + nRealWidth - 1];
+        Unit padValueRight = dstP[nHPadding + nRealWidth - 1];
         for (int w = nRealWidth + nHPadding; w < nPaddedWidth; w++)
             dstP[w] = padValueRight;
         dstP += nUsedPich;
     }
 
     // Top and bottom padding by copying the first and last actual image line that's already been extended horizontally
-    const PixelType *dstPLastLine = dstP - nUsedPich;
+    const Unit *dstPLastLine = dstP - nUsedPich;
     for (int h = 0; h < nPaddedHeight - nVPadding - nRealHeight; h++) {
         memcpy(dstP, dstPLastLine, nPitch);
         dstP += nUsedPich;
     }
 
-    dstP = (PixelType *)(pPlane[plane]);
-    const PixelType *dstPFirstLine = dstP + nUsedPich * nVPadding;
+    dstP = (Unit *)(pPlane[plane]);
+    const Unit *dstPFirstLine = dstP + nUsedPich * nVPadding;
     for (int h = 0; h < nVPadding; h++) {
         memcpy(dstP, dstPFirstLine, nPitch);
         dstP += nUsedPich;
     }
 }
 
-void PyramidPlane::FromExternalPlane(const VSFrame *planeFrame, int hPad, int vPad, int tailGuardLines, const VSAPI *vsapi) noexcept {
+void PyramidPlane::FromExternalPlane(const VSFrame *planeFrame, int channels, int hPad, int vPad, int tailGuardLines, const VSAPI *vsapi) noexcept {
     const VSVideoFormat *format = vsapi->getVideoFrameFormat(planeFrame);
     storage = planeFrame;
+    nChannels = channels;
     pPlane[0] = vsapi->getReadPtr(planeFrame, 0);
     nPitch = vsapi->getStride(planeFrame, 0);
     nHPadding = hPad;
     nVPadding = vPad;
     nHPaddingPel = nHPadding;
     nVPaddingPel = nVPadding;
-    nOffsetPadding = nPitch * nVPadding + nHPadding * format->bytesPerSample;
+    nOffsetPadding = nPitch * nVPadding + nHPadding * format->bytesPerSample * channels;
 
-    nPaddedWidth = vsapi->getFrameWidth(planeFrame, 0);
+    nPaddedWidth = vsapi->getFrameWidth(planeFrame, 0) / channels;
     // tailGuardLines is the gather slack (kLevel0GatherGuardLines for the gathered level-0 plane, 0 otherwise).
     nPaddedHeight = vsapi->getFrameHeight(planeFrame, 0) - tailGuardLines;
 
@@ -792,9 +867,10 @@ void PyramidPlane::FromExternalPlane(const VSFrame *planeFrame, int hPad, int vP
     subPelPlaneOffset = nPitch * nPaddedHeight;
 }
 
-void PyramidPlane::FromExternalPelPlanes(const VSFrame *pelFrame, int pel, int hPad, int vPad, const VSAPI *vsapi) {
+void PyramidPlane::FromExternalPelPlanes(const VSFrame *pelFrame, int channels, int pel, int hPad, int vPad, const VSAPI *vsapi) {
     assert(pel == 2 || pel == 4);
     nPel = pel;
+    nChannels = channels;
     const VSVideoFormat *format = vsapi->getVideoFrameFormat(pelFrame);
     nPitch = vsapi->getStride(pelFrame, 0);
     nHPadding = hPad;
@@ -802,9 +878,9 @@ void PyramidPlane::FromExternalPelPlanes(const VSFrame *pelFrame, int pel, int h
     nHPaddingPel = nHPadding * pel;
     nVPaddingPel = nVPadding * pel;
 
-    nOffsetPadding = nPitch * nVPadding + nHPadding * format->bytesPerSample;
+    nOffsetPadding = nPitch * nVPadding + nHPadding * format->bytesPerSample * channels;
 
-    nPaddedWidth = vsapi->getFrameWidth(pelFrame, 0);
+    nPaddedWidth = vsapi->getFrameWidth(pelFrame, 0) / channels;
     // Subtract the gather guard line(s) before splitting the stacked sub-planes (see kLevel0GatherGuardLines).
     nPaddedHeight = (vsapi->getFrameHeight(pelFrame, 0) - kLevel0GatherGuardLines) / (pel * pel);
 
@@ -816,6 +892,13 @@ void PyramidPlane::FromExternalPelPlanes(const VSFrame *pelFrame, int pel, int h
     storage = pelFrame;
     for (int i = 0; i < pel * pel; i++)
         pPlane[i] = vsapi->getReadPtr(pelFrame, 0) + i * subPelPlaneOffset;
+}
+
+template<typename PixelType, int C>
+void FramePyramid::BuildPlane(const VSFrame *srcFrame, int plane, RFilterParam rFilter, uint8_t *tempBuffer, VSCore *core) noexcept {
+    pyramidLevels[0].planes[plane].CopyAndPadPlane<PixelType, C>(srcFrame, plane, nHPad[plane], nVPad[plane], nWidth[plane] - nRealWidth[plane], nHeight[plane] - nRealHeight[plane], nPel, core, vsapi);
+    for (int i = 1; i < nLevels; i++)
+        pyramidLevels[i].planes[plane].ReducePlane<PixelType, C>(pyramidLevels[i - 1].planes[plane], xRatioUV, yRatioUV, rFilter, tempBuffer, core, vsapi);
 }
 
 void FramePyramid::SharedInit(const VSFrame *srcFrame, int levels, int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, int hPad, int vPad, RFilterParam rFilter, int pel, VSCore *core, const VSAPI *vsapi) {
@@ -876,28 +959,20 @@ void FramePyramid::SharedInit(const VSFrame *srcFrame, int levels, int nBlkSizeX
         nBlkSizePadY[plane] = nHeight[plane] - nRealHeight[plane];
     }
 
-    size_t tempBufferSize = static_cast<size_t>(nWidth[0]) * srcFormat->bytesPerSample * 8;
+    size_t tempBufferSize = (static_cast<size_t>(nWidth[0]) + 16) * srcFormat->bytesPerSample * 8;
     MvuAlignedPtr tempBuffer = mvu_make_aligned<uint8_t>(tempBufferSize);
 
-    if (srcFormat->bytesPerSample == 1) {
-        for (int plane = 0; plane < (chroma ? 3 : 1); plane++) {
-            pyramidLevels[0].planes[plane].CopyAndPadPlane<uint8_t>(srcFrame, plane, nHPad[plane], nVPad[plane], nWidth[plane] - nRealWidth[plane], nHeight[plane] - nRealHeight[plane], nPel, core, vsapi);
-            for (int i = 1; i < levels; i++)
-                pyramidLevels[i].planes[plane].ReducePlane<uint8_t>(pyramidLevels[i - 1].planes[plane], xRatioUV, yRatioUV, rFilter, tempBuffer.get(), core, vsapi);
-        }
-    } else if (srcFormat->bytesPerSample == 2) {
-        for (int plane = 0; plane < (chroma ? 3 : 1); plane++) {
-            pyramidLevels[0].planes[plane].CopyAndPadPlane<uint16_t>(srcFrame, plane, nHPad[plane], nVPad[plane], nWidth[plane] - nRealWidth[plane], nHeight[plane] - nRealHeight[plane], nPel, core, vsapi);
-            for (int i = 1; i < levels; i++)
-                pyramidLevels[i].planes[plane].ReducePlane<uint16_t>(pyramidLevels[i - 1].planes[plane], xRatioUV, yRatioUV, rFilter, tempBuffer.get(), core, vsapi);
-        }
-    } else {
-        for (int plane = 0; plane < (chroma ? 3 : 1); plane++) {
-            pyramidLevels[0].planes[plane].CopyAndPadPlane<float>(srcFrame, plane, nHPad[plane], nVPad[plane], nWidth[plane] - nRealWidth[plane], nHeight[plane] - nRealHeight[plane], nPel, core, vsapi);
-            for (int i = 1; i < levels; i++)
-                pyramidLevels[i].planes[plane].ReducePlane<float>(pyramidLevels[i - 1].planes[plane], xRatioUV, yRatioUV, rFilter, tempBuffer.get(), core, vsapi);
-        }
-    }
+    auto build = [&]<typename PixelType>(PixelType) {
+        BuildPlane<PixelType, 1>(srcFrame, 0, rFilter, tempBuffer.get(), core);
+        if (chroma)
+            BuildPlane<PixelType, 2>(srcFrame, 1, rFilter, tempBuffer.get(), core);
+    };
+    if (srcFormat->bytesPerSample == 1)
+        build(uint8_t{});
+    else if (srcFormat->bytesPerSample == 2)
+        build(uint16_t{});
+    else
+        build(float{});
 }
 
 FramePyramid::FramePyramid(const VSFrame *srcFrame, int levels, int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, int hPad, int vPad, RFilterParam rFilter, int pel, SharpParam sharp, VSCore *core, const VSAPI *vsapi) {
@@ -974,22 +1049,22 @@ void FramePyramid::LoadFrameData(const VSFrame *srcFrame, int maxLevel, const st
 
         for (int level = 0; level < loadLevels; level++) {
             std::string propStr = prefix + "SuperLevel" + std::to_string(level);
-            for (int plane = 0; plane < (chroma ? 3 : 1); plane++) {
+            for (int plane = 0; plane < NumPlanes(); plane++) {
                 const VSFrame *frame = vsapi->mapGetFrame(props, propStr.c_str(), plane, &err);
                 if (!frame)
                     throw SuperPyramidError("Plane data missing in super frame metadata");
                 if (level == 0 && nPel > 1)
-                    pyramidLevels[level].planes[plane].FromExternalPelPlanes(frame, nPel, nHPad[plane], nVPad[plane], vsapi);
+                    pyramidLevels[level].planes[plane].FromExternalPelPlanes(frame, kChannels[plane], nPel, nHPad[plane], nVPad[plane], vsapi);
                 else
                     // Only level 0 carries the gather guard line(s); deeper levels (ReducePlane) do not.
-                    pyramidLevels[level].planes[plane].FromExternalPlane(frame, nHPad[plane], nVPad[plane], level == 0 ? kLevel0GatherGuardLines : 0, vsapi);
+                    pyramidLevels[level].planes[plane].FromExternalPlane(frame, kChannels[plane], nHPad[plane], nVPad[plane], level == 0 ? kLevel0GatherGuardLines : 0, vsapi);
             }
         }
 
         // Validate that every loaded plane's padded dimensions match the declared metadata.
         // Padding is constant across all levels; only content shrinks via PlaneDimensionLuma,
         // which is the same reduction ReducePlane applies when building the pyramid.
-        for (int plane = 0; plane < (chroma ? 3 : 1); plane++) {
+        for (int plane = 0; plane < NumPlanes(); plane++) {
             int expectedWidth = nWidth[plane];
             int expectedHeight = nHeight[plane];
             for (int level = 0; level < loadLevels; level++) {
@@ -1010,7 +1085,7 @@ void FramePyramid::LoadFrameData(const VSFrame *srcFrame, int maxLevel, const st
 
         // Propagate real dimensions to level 0 where they're relevant
         if (!pyramidLevels.empty()) {
-            for (int plane = 0; plane < (chroma ? 3 : 1); plane++) {
+            for (int plane = 0; plane < NumPlanes(); plane++) {
                 pyramidLevels[0].planes[plane].nRealHeight = nRealHeight[plane];
                 pyramidLevels[0].planes[plane].nRealWidth = nRealWidth[plane];
             }
@@ -1047,8 +1122,8 @@ FramePyramid::FramePyramid(VSNode *node, const std::string &prefix, const VSAPI 
 
 void FramePyramid::FreeFrames() noexcept {
     for (auto &level : pyramidLevels) {
-        for (int i = 0; i < 3; i++)
-            vsapi->freeFrame(level.planes[i].storage);
+        for (const PyramidPlane &plane : level.planes)
+            vsapi->freeFrame(plane.storage);
     }
 
     vsapi->freeFrame(serializedData);
@@ -1061,16 +1136,17 @@ FramePyramid::~FramePyramid() {
 void FramePyramid::GeneratePelPlanes(SharpParam sharp, const VSAPI *vsapi) {
     if (nPel != 2 && nPel != 4)
         throw SuperPyramidError("Pel value must be 2 or 4");
-    if (bitsPerSample == 8) {
-        for (int plane = 0; plane < (chroma ? 3 : 1); plane++)
-            pyramidLevels[0].planes[plane].GeneratePelPlanes<uint8_t>(sharp, vsapi);
-    } else if (bitsPerSample == 32) {
-        for (int plane = 0; plane < (chroma ? 3 : 1); plane++)
-            pyramidLevels[0].planes[plane].GeneratePelPlanes<float>(sharp, vsapi);
-    } else {
-        for (int plane = 0; plane < (chroma ? 3 : 1); plane++)
-            pyramidLevels[0].planes[plane].GeneratePelPlanes<uint16_t>(sharp, vsapi);
-    }
+    auto generate = [&]<typename PixelType>(PixelType) {
+        pyramidLevels[0].planes[0].GeneratePelPlanes<PixelType, 1>(sharp, vsapi);
+        if (chroma)
+            pyramidLevels[0].planes[1].GeneratePelPlanes<PixelType, 2>(sharp, vsapi);
+    };
+    if (bitsPerSample == 8)
+        generate(uint8_t{});
+    else if (bitsPerSample == 32)
+        generate(float{});
+    else
+        generate(uint16_t{});
 }
 
 void FramePyramid::SetExternalPelPlanes(const VSFrame *srcFrame, const VSFrame *pelFrame, const VSAPI *vsapi) {
@@ -1089,16 +1165,17 @@ void FramePyramid::SetExternalPelPlanes(const VSFrame *srcFrame, const VSFrame *
         vsapi->getFrameHeight(pelFrame, 0) != pyramidLevels[0].planes[0].nRealHeight * nPel)
         throw SuperPyramidError("Pel frame dimensions are not a suitable multiple of the source frame dimensions");
 
-    if (bitsPerSample == 8) {
-        for (int plane = 0; plane < (chroma ? 3 : 1); plane++)
-            pyramidLevels[0].planes[plane].SetExternalPelPlanes<uint8_t>(pelFrame, plane, vsapi);
-    } else if (bitsPerSample == 32) {
-        for (int plane = 0; plane < (chroma ? 3 : 1); plane++)
-            pyramidLevels[0].planes[plane].SetExternalPelPlanes<float>(pelFrame, plane, vsapi);
-    } else {
-        for (int plane = 0; plane < (chroma ? 3 : 1); plane++)
-            pyramidLevels[0].planes[plane].SetExternalPelPlanes<uint16_t>(pelFrame, plane, vsapi);
-    }
+    auto generate = [&]<typename PixelType>(PixelType) {
+        pyramidLevels[0].planes[0].SetExternalPelPlanes<PixelType, 1>(pelFrame, 0, vsapi);
+        if (chroma)
+            pyramidLevels[0].planes[1].SetExternalPelPlanes<PixelType, 2>(pelFrame, 1, vsapi);
+    };
+    if (bitsPerSample == 8)
+        generate(uint8_t{});
+    else if (bitsPerSample == 32)
+        generate(float{});
+    else
+        generate(uint16_t{});
 }
 
 void FramePyramid::ExportFrameData(VSFrame *dst, const std::string &prefix) const noexcept {
@@ -1108,7 +1185,7 @@ void FramePyramid::ExportFrameData(VSFrame *dst, const std::string &prefix) cons
     for (int level = 0; vsapi->mapDeleteKey(props, (prefix + "SuperLevel" + std::to_string(level)).c_str()); level++) {}
 
     for (size_t level = 0; level < pyramidLevels.size(); level++) {
-        for (int plane = 0; plane < (chroma ? 3 : 1); plane++) {
+        for (int plane = 0; plane < NumPlanes(); plane++) {
             assert(pyramidLevels[level].planes[plane].storage);
             vsapi->mapSetFrame(props, (prefix + "SuperLevel" + std::to_string(level)).c_str(), pyramidLevels[level].planes[plane].storage, maAppend);
         }

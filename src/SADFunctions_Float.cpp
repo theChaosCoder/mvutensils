@@ -24,6 +24,7 @@ static constexpr auto sad_f32_functions = std::to_array<FunctionTableEntry<SADFu
     SAD_F32(32, 8) SAD_F32(32, 16) SAD_F32(32, 32) SAD_F32(32, 64)
     SAD_F32(64, 16) SAD_F32(64, 32) SAD_F32(64, 64) SAD_F32(64, 128)
     SAD_F32(128, 32) SAD_F32(128, 64) SAD_F32(128, 128)
+    SAD_F32(32, 1) SAD_F32(32, 2) SAD_F32(32, 4) SAD_F32(64, 8) SAD_F32(128, 16) // interleaved chroma of 4:4:4 and 4:4:0
 });
 
 void selectSADFunctionFloat(unsigned width, unsigned height, SADFunction &sad) {

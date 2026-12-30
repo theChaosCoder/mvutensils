@@ -22,12 +22,13 @@ class OverlapWindows {
     int ny = -1;
     int ox = -1; // overap sizes
     int oy = -1;
-    int size = -1; // full window size= nx*ny
+    int size = -1; // full window size= nx*channels*ny
 
     std::vector<int16_t> windows; // one for every combination of neighbours a block can have
 public:
     OverlapWindows() = default;
-    void Init(int nx, int ny, int ox, int oy);
+    // channels: the interleaved samples of a pixel, which all get the weight of the pixel. The sizes count pixels
+    void Init(int nx, int ny, int ox, int oy, int channels = 1);
     // The window of block (bx, by), which fades out only towards the neighbours it has
     const int16_t *GetWindow(int bx, int by, int nBlkX, int nBlkY) const {
         auto neighbours = [](int b, int nBlk) { return (b > 0 ? 1 : 0) + (b < nBlk - 1 ? 2 : 0); };

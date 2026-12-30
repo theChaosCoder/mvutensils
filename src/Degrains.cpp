@@ -67,8 +67,9 @@ struct DegrainData {
 
     ptrdiff_t dstTempPitch;
 
-    OverlapsFunction OVERS[3];
-    DenoiseFunction DEGRAIN[3];
+    // luma, and chroma with U and V interleaved
+    OverlapsFunction OVERS[2];
+    DenoiseFunction DEGRAIN[2];
 
     AnalysisGeometry vectorGeometry[radius * 2];
     SuperGeometry superGeometry;
@@ -79,7 +80,7 @@ struct DegrainData {
     int xSubUV;
     int ySubUV;
 
-    OverlapWindows OverWins[3];
+    OverlapWindows OverWins[2];
 
     std::string prefix;
     std::string filterName;
@@ -148,10 +149,13 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
 
         uint8_t *pDst[3] = {};
         uint8_t *pDstCur[3] = {};
-        const uint8_t *pSrcCur[3] = {};
-        const uint8_t *pSrc[3] = {};
+        const uint8_t *pSrcCur[2] = {};
+        const uint8_t *pSrc[2] = {};
         ptrdiff_t nDstPitches[3] = {};
-        ptrdiff_t nSrcPitches[3] = {};
+        ptrdiff_t nSrcPitches[2] = {};
+        // The output has three planes, the super clips two: luma, and chroma with U and V interleaved
+        const int numPlanes = d->vi->format.numPlanes == 1 ? 1 : 2;
+        const bool process[2] = { d->process[0], d->process[1] || d->process[2] };
         bool isUsable[radius * 2] = {};
 
         try {
@@ -186,8 +190,12 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
                     continue;
                 pDst[i] = vsapi->getWritePtr(dst, i);
                 nDstPitches[i] = vsapi->getStride(dst, i);
-                pSrc[i] = srcLevel.planes[i].GetPointer<PixelType>(0, 0);
-                nSrcPitches[i] = srcLevel.planes[i].nPitch;
+            }
+            pSrc[0] = srcLevel.planes[0].GetPointer<PixelType>(0, 0);
+            nSrcPitches[0] = srcLevel.planes[0].nPitch;
+            if (numPlanes > 1) {
+                pSrc[1] = srcLevel.planes[1].GetPointer<PixelType, 2>(0, 0);
+                nSrcPitches[1] = srcLevel.planes[1].nPitch;
             }
 
             const int xSubUV = d->xSubUV;
@@ -195,17 +203,18 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
             const int nBlkX = geometry.blkX;
             const int nBlkY = geometry.blkY;
             const ptrdiff_t dstTempPitch = d->dstTempPitch;
-            const int nOverlapX[3] = { geometry.overlapX, nOverlapX[0] >> xSubUV, nOverlapX[1] };
-            const int nOverlapY[3] = { geometry.overlapY, nOverlapY[0] >> ySubUV, nOverlapY[1] };
-            const int nBlkSizeX[3] = { geometry.blkSizeX, nBlkSizeX[0] >> xSubUV, nBlkSizeX[1] };
-            const int nBlkSizeY[3] = { geometry.blkSizeY, nBlkSizeY[0] >> ySubUV, nBlkSizeY[1] };
-            const int nWidth_B[3] = { nBlkX * (nBlkSizeX[0] - nOverlapX[0]) + nOverlapX[0], nWidth_B[0] >> xSubUV, nWidth_B[1] };
+            // The horizontal sizes count samples, two per pixel in chroma
+            const int nOverlapX[2] = { geometry.overlapX, (geometry.overlapX >> xSubUV) * 2 };
+            const int nOverlapY[2] = { geometry.overlapY, geometry.overlapY >> ySubUV };
+            const int nBlkSizeX[2] = { geometry.blkSizeX, (geometry.blkSizeX >> xSubUV) * 2 };
+            const int nBlkSizeY[2] = { geometry.blkSizeY, geometry.blkSizeY >> ySubUV };
+            const int nWidth_B[2] = { nBlkX * (nBlkSizeX[0] - nOverlapX[0]) + nOverlapX[0], nBlkX * (nBlkSizeX[1] - nOverlapX[1]) + nOverlapX[1] };
             const auto *thSAD = d->thSAD;
 
-            OverlapWindows *OverWins[3] = { &d->OverWins[0], &d->OverWins[1], &d->OverWins[2] };
+            OverlapWindows *OverWins[2] = { &d->OverWins[0], &d->OverWins[1] };
             MvuAlignedPtr<uint8_t> DstTempAlloc(nullptr, mvu_aligned_free);
             uint8_t *DstTemp = nullptr;
-            int tmpBlockPitch = nBlkSizeX[0] * bytesPerSample;
+            int tmpBlockPitch = std::max(nBlkSizeX[0], nBlkSizeX[1]) * bytesPerSample;
             if (nOverlapX[0] > 0 || nOverlapY[0] > 0) {
                 DstTempAlloc.reset(mvu_aligned_malloc<uint8_t>(dstTempPitch * nBlkSizeY[0], MVU_MEMORY_ALIGN));
                 DstTemp = DstTempAlloc.get();
@@ -213,6 +222,28 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
 
             auto tmpBlockAlloc = mvu_make_aligned<uint8_t>(tmpBlockPitch * nBlkSizeY[0]);
             uint8_t *tmpBlock = tmpBlockAlloc.get();
+
+            // One row of blocks of finished chroma, still interleaved, and below it a line for a plane that isn't wanted
+            MvuAlignedPtr<uint8_t> uvRowsAlloc(nullptr, mvu_aligned_free);
+            uint8_t *uvRows = nullptr;
+            const ptrdiff_t uvPitch = (static_cast<ptrdiff_t>(nWidth_B[1]) * bytesPerSample + MVU_MEMORY_ALIGN - 1) / MVU_MEMORY_ALIGN * MVU_MEMORY_ALIGN;
+            if (numPlanes > 1 && process[1]) {
+                uvRowsAlloc.reset(mvu_aligned_malloc<uint8_t>(uvPitch * (nBlkSizeY[1] + 1), MVU_MEMORY_ALIGN));
+                uvRows = uvRowsAlloc.get();
+            }
+            const int uvWidth = numPlanes > 1 ? vsapi->getFrameWidth(dst, 1) : 0;
+            auto splitChroma = [&](int height) {
+                if (d->needsLimit[1]) {
+                    if constexpr (std::is_integral_v<PixelType>)
+                        LimitChanges_C<PixelType>(uvRows, uvPitch, pSrcCur[1], nSrcPitches[1], uvWidth * 2, height, d->nLimit[1]);
+                    else
+                        LimitChanges_C<PixelType>(uvRows, uvPitch, pSrcCur[1], nSrcPitches[1], uvWidth * 2, height, d->fLimit[1]);
+                }
+                uint8_t *unwanted = uvRows + uvPitch * nBlkSizeY[1];
+                for (int y = 0; y < height; y++)
+                    UnweaveRow<PixelType>(d->process[1] ? pDstCur[1] + y * nDstPitches[1] : unwanted, d->process[2] ? pDstCur[2] + y * nDstPitches[2] : unwanted,
+                        uvRows + y * uvPitch, uvWidth);
+            };
 
             const FramePyramidLevel *pPlanes[radius * 2] = {};
 
@@ -226,18 +257,17 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
             pDstCur[2] = pDst[2];
             pSrcCur[0] = pSrc[0];
             pSrcCur[1] = pSrc[1];
-            pSrcCur[2] = pSrc[2];
 
             // The block weights of each distinct per-plane threshold set (one for all planes by default)
             constexpr int nWeights = radius * 2 + 1;
-            int weightSet[3] = {};
-            std::unique_ptr<uint16_t[]> weights[3];
-            for (int plane = 0; plane < d->vi->format.numPlanes; plane++) {
-                if (!d->process[plane])
+            int weightSet[2] = {};
+            std::unique_ptr<uint16_t[]> weights[2];
+            for (int plane = 0; plane < numPlanes; plane++) {
+                if (!process[plane])
                     continue;
                 weightSet[plane] = plane;
                 for (int q = 0; q < plane; q++) {
-                    bool same = d->process[q];
+                    bool same = process[q];
                     for (int r = 0; same && r < radius * 2; r++)
                         same = thSAD[r][q] == thSAD[r][plane];
                     if (same) {
@@ -252,8 +282,8 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
             }
             // -----------------------------------------------------------------------------
 
-            for (int plane = 0; plane < d->vi->format.numPlanes; plane++) {
-                if (!d->process[plane])
+            for (int plane = 0; plane < numPlanes; plane++) {
+                if (!process[plane])
                     continue;
 
                 // the kernel steps the references with the centre's stride; the frames were checked against geometries that
@@ -264,6 +294,10 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
                 if (nOverlapX[0] == 0 && nOverlapY[0] == 0) {
                     const int frameW = vsapi->getFrameWidth(dst, plane);
                     const int frameH = vsapi->getFrameHeight(dst, plane);
+
+                    // whole blocks always fit into uvRows
+                    uint8_t *const *pOut = plane ? &uvRows : &pDstCur[0];
+                    const ptrdiff_t nOutPitch = plane ? uvPitch : nDstPitches[0];
 
                     for (int by = 0; by < nBlkY; by++) {
                         const int dstPixY = by * nBlkSizeY[plane];
@@ -281,15 +315,15 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
                             const int dstPixX = xx / bytesPerSample;
                             const int validW = std::min(nBlkSizeX[plane], frameW - dstPixX);
 
-                            if (validW == nBlkSizeX[plane] && validH == nBlkSizeY[plane]) {
+                            if (plane || (validW == nBlkSizeX[plane] && validH == nBlkSizeY[plane])) {
                                 // Block fits entirely — write directly
-                                d->DEGRAIN[plane](pDstCur[plane] + xx, nDstPitches[plane], pSrcCur[plane] + xx, nSrcPitches[plane],
+                                d->DEGRAIN[plane](*pOut + xx, nOutPitch, pSrcCur[plane] + xx, nSrcPitches[plane],
                                     pointers, w[0], w + 1);
                             } else if (validW > 0) {
                                 // Edge block — write to tmpBlock, then copy only the valid region
                                 d->DEGRAIN[plane](tmpBlock, tmpBlockPitch, pSrcCur[plane] + xx, nSrcPitches[plane],
                                     pointers, w[0], w + 1);
-                                mvu_bitblt(pDstCur[plane] + xx, nDstPitches[plane],
+                                mvu_bitblt(*pOut + xx, nOutPitch,
                                     tmpBlock, tmpBlockPitch,
                                     validW * bytesPerSample, validH);
                             }
@@ -297,6 +331,10 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
                             xx += nBlkSizeX[plane] * bytesPerSample;
                         }
 
+                        if (plane) {
+                            splitChroma(validH);
+                            pDstCur[2] += nBlkSizeY[plane] * nDstPitches[2];
+                        }
                         pDstCur[plane] += nBlkSizeY[plane] * nDstPitches[plane];
                         pSrcCur[plane] += nBlkSizeY[plane] * nSrcPitches[plane];
                     }
@@ -334,12 +372,17 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
                         // Last block row outputs all nBlkSizeY rows; others output only stepY
                         int rowsToOutput = (by == nBlkY - 1) ? nBlkSizeY[plane] : stepY;
                         int outputHeight = std::min(rowsToOutput, vsapi->getFrameHeight(dst, plane) - by * stepY);
-                        int outputWidth = std::min(nWidth_B[plane], vsapi->getFrameWidth(dst, plane));
+                        int outputWidth = std::min(nWidth_B[plane], plane ? uvWidth * 2 : vsapi->getFrameWidth(dst, plane));
 
-                        if (outputHeight > 0)
+                        if (outputHeight > 0 && plane) {
+                            ToPixels<PixelType>(uvRows, uvPitch, DstTemp, dstTempPitch, outputWidth, outputHeight, bitsPerSample);
+                            splitChroma(outputHeight);
+                        } else if (outputHeight > 0)
                             ToPixels<PixelType>(pDstCur[plane], nDstPitches[plane], DstTemp, dstTempPitch,
                                 outputWidth, outputHeight, bitsPerSample);
 
+                        if (plane)
+                            pDstCur[2] += nDstPitches[2] * rowsToOutput;
                         pDstCur[plane] += nDstPitches[plane] * rowsToOutput;
                         pSrcCur[plane] += stepY * nSrcPitches[plane];
 
@@ -349,7 +392,7 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
                     }
                 }
 
-                if (d->needsLimit[plane]) {
+                if (!plane && d->needsLimit[plane]) { // splitChroma has done chroma
                     if constexpr (std::is_integral_v<PixelType>)
                         LimitChanges_C<PixelType>(pDst[plane], nDstPitches[plane],
                             pSrc[plane], nSrcPitches[plane],
@@ -399,6 +442,11 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
         DEGRAIN(radius, 16, 8)\
         DEGRAIN(radius, 16, 16)\
         DEGRAIN(radius, 16, 32)\
+        DEGRAIN(radius, 32, 1)\
+        DEGRAIN(radius, 32, 2)\
+        DEGRAIN(radius, 32, 4)\
+        DEGRAIN(radius, 64, 8)\
+        DEGRAIN(radius, 128, 16)\
         DEGRAIN(radius, 32, 8)\
         DEGRAIN(radius, 32, 16)\
         DEGRAIN(radius, 32, 32)\
@@ -451,8 +499,12 @@ static void selectFunctions(DegrainData<radius> &d, const MotionBlockPyramid &ve
     d.OVERS[0] = selectOverlapsFunction(nBlkSizeX, nBlkSizeY, bits);
     d.DEGRAIN[0] = selectDegrainFunction(radius, nBlkSizeX, nBlkSizeY, bits);
 
-    d.OVERS[1] = d.OVERS[2] = selectOverlapsFunction(nBlkSizeX / xRatioUV, nBlkSizeY / yRatioUV, bits);
-    d.DEGRAIN[1] = d.DEGRAIN[2] = selectDegrainFunction(radius, nBlkSizeX / xRatioUV, nBlkSizeY / yRatioUV, bits);
+    if (d.vi->format.numPlanes == 1 || !(d.process[1] || d.process[2]))
+        return;
+
+    // the kernels work on samples, two per chroma pixel
+    d.OVERS[1] = selectOverlapsFunction(nBlkSizeX / xRatioUV * 2, nBlkSizeY / yRatioUV, bits);
+    d.DEGRAIN[1] = selectDegrainFunction(radius, nBlkSizeX / xRatioUV * 2, nBlkSizeY / yRatioUV, bits);
 }
 
 static inline void getProcessPlanesArg(const VSMap *in, bool process[3], const VSAPI *vsapi) {
@@ -628,7 +680,9 @@ static void VS_CC degrainCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
         const AnalysisGeometry &geometry = d->vectorGeometry[0];
 
         // accumulator is 1x pixel width for float (bytesPerSample 4), 2x for 8/16-bit integer.
-        d->dstTempPitch = ((geometry.width + 15) / 16) * 16 * d->vi->format.bytesPerSample * (d->vi->format.bytesPerSample == 4 ? 1 : 2);
+        // a chroma row has two samples per pixel, more than luma's when chroma isn't subsampled horizontally
+        const int accWidth = geometry.width * (d->vi->format.numPlanes > 1 && d->vi->format.subSamplingW == 0 ? 2 : 1);
+        d->dstTempPitch = ((accWidth + 15) / 16) * 16 * d->vi->format.bytesPerSample * (d->vi->format.bytesPerSample == 4 ? 1 : 2);
 
         d->xSubUV = d->vi->format.subSamplingW;
         d->ySubUV = d->vi->format.subSamplingH;
@@ -636,10 +690,8 @@ static void VS_CC degrainCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
         if (geometry.overlapX || geometry.overlapY) {
             d->OverWins[0].Init(geometry.blkSizeX, geometry.blkSizeY, geometry.overlapX, geometry.overlapY);
 
-            if (d->vi->format.colorFamily != cfGray) {
-                for (int plane = 1; plane < 3; plane++)
-                    d->OverWins[plane].Init(geometry.blkSizeX >> d->xSubUV, geometry.blkSizeY >> d->ySubUV, geometry.overlapX >> d->xSubUV, geometry.overlapY >> d->ySubUV);
-            }
+            if (d->vi->format.colorFamily != cfGray)
+                d->OverWins[1].Init(geometry.blkSizeX >> d->xSubUV, geometry.blkSizeY >> d->ySubUV, geometry.overlapX >> d->xSubUV, geometry.overlapY >> d->ySubUV, 2);
         }
 
         selectFunctions<radius>(*d, *vectors[0], super);
