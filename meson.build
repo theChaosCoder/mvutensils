@@ -49,9 +49,9 @@ avx512_sources = files(
 # else. On x86 the AVX2/AVX-512 hand kernels (in the avx2/avx512 libs, NOT fast-math) override it.
 floatsad_sources = files('src/SADFunctions_Float.cpp')
 
+# Compensate and the Flow filters are left out, the prototype of interleaved chroma doesn't convert them
 main_sources = files(
     'src/Analyse.cpp',
-    'src/Compensate.cpp',
     'src/CopyCode.cpp',
     'src/CPU.cpp',
     'src/Degrains.cpp',
@@ -61,10 +61,6 @@ main_sources = files(
     'src/DepanShared.cpp',
     'src/DepanStabilise.cpp',
     'src/EntryPoint.cpp',
-    'src/Flow.cpp',
-    'src/FlowBlur.cpp',
-    'src/FlowFPS.cpp',
-    'src/FlowInter.cpp',
     'src/Mask.cpp',
     'src/MaskResize.cpp',
     'src/MotionBlockPyramid.cpp',
