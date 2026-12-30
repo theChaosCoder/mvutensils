@@ -8,6 +8,10 @@
 #include <utility>
 #include "Common.h"
 
+#if defined(MVTOOLS_X86)
+#include <xmmintrin.h>
+#endif
+
 static constexpr VECTOR zeroMVCandidate = { 0, 0, 0 };
 
 ///////////////////////////////////
@@ -920,6 +924,24 @@ void MotionBlockLevel::PseudoEPZSearch(int blkIdx, int blkx, int blky, int blkSc
 }
 
 
+// How many blocks ahead of the search the pixels are fetched, so that they are there when it arrives.
+static constexpr int kPrefetchDistance = 24;
+static constexpr int kCacheLine = 64;
+
+// Asks for the cache lines of a rectangle and doesn't wait for them. Harmless for addresses outside of the plane.
+static inline void PrefetchRect(const uint8_t *ptr, ptrdiff_t pitch, int rowBytes, int rows) noexcept {
+    for (int r = 0; r < rows; r++, ptr += pitch) {
+        for (int b = 0; b < rowBytes; b += kCacheLine) {
+#if defined(MVTOOLS_X86)
+            _mm_prefetch(reinterpret_cast<const char *>(ptr + b), _MM_HINT_T0);
+#else
+            __builtin_prefetch(ptr + b);
+#endif
+        }
+    }
+}
+
+
 template <int nLogPel, typename PixelType>
 void MotionBlockLevel::DoSearchMVs(const FramePyramidLevel &pSrcFrame, const FramePyramidLevel &pRefFrame,
     SearchType st, int stp, int64_t lambda, int64_t lsad, int pnew,
@@ -984,6 +1006,36 @@ void MotionBlockLevel::DoSearchMVs(const FramePyramidLevel &pSrcFrame, const Fra
         for (int iblkx = 0; iblkx < nBlkX; iblkx++) {
             int blkx = blkxStart + iblkx * blkScanDir;
             int blkIdx = blky * nBlkX + blkx;
+
+            // The hardware prefetchers follow lines, not the short rows of blocks. Fetch what the blocks some places ahead are the first
+            // to need: their new columns in the rows that the blocks above didn't use, around the predicted vector in all sub-pel planes.
+            for (int ahead = iblkx == 0 ? 1 : kPrefetchDistance; ahead <= kPrefetchDistance; ahead++) {
+                const int blkxAhead = blkx + ahead * blkScanDir;
+                if (blkxAhead < 0 || blkxAhead >= nBlkX)
+                    break;
+
+                // One cache line holds the new columns of several blocks, only the first of them fetches it.
+                const int stepBytes = (nBlkSizeX - nOverlapX) * static_cast<int>(sizeof(PixelType));
+                const int column = (x[0] + ahead * blkScanDir * (nBlkSizeX - nOverlapX) + (blkScanDir > 0 ? nOverlapX : 0)) * static_cast<int>(sizeof(PixelType));
+                const int inLine = column & (kCacheLine - 1);
+                if (blkScanDir > 0 ? inLine >= stepBytes : inLine < kCacheLine - stepBytes)
+                    continue;
+
+                const VECTOR v = vectors[blky * nBlkX + blkxAhead];
+                for (int p = 0; p < (chroma ? 3 : 1); p++) {
+                    const int shiftX = p ? nLogxRatioUV : 0;
+                    const int shiftY = p ? nLogyRatioUV : 0;
+                    const PyramidPlane &src = pSrcFrame.planes[p];
+                    const PyramidPlane &ref = pRefFrame.planes[p];
+                    const int rowsUsed = blky ? nOverlapY >> shiftY : 0;
+                    const int rows = (nBlkSizeY >> shiftY) - rowsUsed;
+                    const ptrdiff_t offset = (column >> shiftX) + (y[p] + rowsUsed) * src.nPitch;
+                    const ptrdiff_t refOffset = (column >> shiftX) + (v.x >> (nLogPel + shiftX)) * static_cast<ptrdiff_t>(sizeof(PixelType)) + (y[p] + rowsUsed + 1 + (v.y >> (nLogPel + shiftY))) * ref.nPitch;
+                    PrefetchRect(src.pPlane[0] + offset, src.nPitch, stepBytes >> shiftX, rows);
+                    for (int k = 0; k < nPel * nPel; k++)
+                        PrefetchRect(ref.pPlane[k] + refOffset, ref.nPitch, stepBytes >> shiftX, rows);
+                }
+            }
 
             //create aligned copy
             BLITLUMA(pSrc_temp[0], nSrcPitch_temp[0], pSrcFrame.planes[0].GetAbsolutePointerPel1<PixelType>(x[0], y[0]), pSrcFrame.planes[0].nPitch);
