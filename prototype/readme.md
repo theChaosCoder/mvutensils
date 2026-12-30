@@ -18,7 +18,8 @@ It is an experiment to measure the gain, not a release.
 
 ## Speed
 
-How much faster than v12, 720p 4:2:0 footage with added noise, Super + AnalyseMany + Degrain with radius 3, all threads:
+How much faster than v12, 4:2:0 footage with added noise (another clip on each machine: 1080p on the Ryzen, 720p on the M4),
+Super + AnalyseMany + Degrain with radius 3, all threads:
 
 | Bits | Block / overlap | Ryzen 5 9600X (AVX-512) | Apple M4 |
 |---|---|---:|---:|
