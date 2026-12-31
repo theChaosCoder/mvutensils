@@ -103,6 +103,9 @@
     <ClInclude Include="..\src\CPU.h" />
     <ClInclude Include="..\src\DepanCompensatePlane.h" />
     <ClInclude Include="..\src\DepanShared.h" />
+    <ClInclude Include="..\src\FastDegrain.h" />
+    <ClInclude Include="..\src\FastDegrainShared.h" />
+    <ClInclude Include="..\src\FastDegrain_NEON.h" />
     <ClInclude Include="..\src\FastSearch.h" />
     <ClInclude Include="..\src\FastSearchShared.h" />
     <ClInclude Include="..\src\FastSearch_NEON.h" />
@@ -189,6 +192,16 @@
     <ClCompile Include="..\src\FlowShared_AVX512.cpp">
       <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">AdvancedVectorExtensions512</EnableEnhancedInstructionSet>
       <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='Release|x64'">AdvancedVectorExtensions512</EnableEnhancedInstructionSet>
+    </ClCompile>
+    <ClCompile Include="..\src\FastDegrain.cpp">
+      <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">/clang:-ffp-contract=off %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Release|x64'">/clang:-ffp-contract=off %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <ClCompile Include="..\src\FastDegrain_AVX2.cpp">
+      <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+      <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='Release|x64'">AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+      <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">/clang:-ffp-contract=off %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Release|x64'">/clang:-ffp-contract=off %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile Include="..\src\FastSearch.cpp">
       <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">/clang:-ffp-contract=off %(AdditionalOptions)</AdditionalOptions>

@@ -30,6 +30,7 @@
 #include <VapourSynth4.h>
 
 #include "Degrains.h"
+#include "FastDegrain.h"
 #include "FunctionTable.h"
 #include "Overlap.h"
 #include "Common.h"
@@ -73,6 +74,7 @@ struct DegrainData {
     AnalysisGeometry vectorGeometry[radius * 2];
     SuperGeometry superGeometry;
     SuperGeometry centerSuperGeometry;
+    bool fast; // the super clips were made with fast=1
 
     bool process[3];
 
@@ -101,6 +103,77 @@ struct DegrainData {
             vsapi->freeNode(node);
     }
 };
+
+// Writes the planes of dst if the super clips were made with fast=1
+template<int radius>
+static void degrainFast(const DegrainData<radius> *d, int n, VSFrame *dst, VSFrameContext *frameCtx, const VSAPI *vsapi) {
+    const VSFrame *centerFrame = vsapi->getFrameFilter(n, d->centerSuper ? d->centerSuper : d->super, frameCtx);
+    const FramePyramid center(centerFrame, 0, d->prefix, vsapi, d->centerSuper ? d->centerSuperGeometry : d->superGeometry);
+    const FastSuperPlanes centerPlanes(centerFrame, center, d->prefix, vsapi);
+
+    FastDegrainJob job = {};
+    job.nBlkX = d->vectorGeometry[0].blkX;
+    job.nBlkY = d->vectorGeometry[0].blkY;
+    job.nWidth = d->vi->width;
+    job.nHeight = d->vi->height;
+    job.nReach = std::min({ kFastReach, d->superGeometry.hPad, d->superGeometry.vPad });
+    job.center = &centerPlanes;
+    job.centerUserWeight = static_cast<float>(d->userWeights[0]);
+
+    // The SADs of the vectors are those of 8 bit samples
+    const double depthScale = ((1 << d->vectorGeometry[0].bitsPerSample) - 1) / 255.0;
+    std::optional<FastVectorPlanes> vectors[radius * 2];
+    std::optional<FastSuperPlanes> refPlanes[radius * 2];
+    int refIndex[radius * 2];
+
+    for (int r = 0; r < radius * 2; r++) {
+        const VSFrame *vectorFrame = vsapi->getFrameFilter(n, d->vectors[r], frameCtx);
+        const MotionBlockPyramid metadata(vectorFrame, false, d->prefix, vsapi);
+        if (metadata.GetState() == MotionBlockPyramid::State::Invalid)
+            continue;
+        const VSMap *props = vsapi->getFramePropertiesRO(vectorFrame);
+        if (vsapi->mapGetType(props, (d->prefix + "AnalysisField").c_str()) != ptVideoFrame) {
+            if (vsapi->mapNumElements(props, (d->prefix + "AnalysisVectors").c_str()) > 0)
+                throw std::runtime_error("a super clip made with fast needs vectors that Analyse found in such a one");
+            continue;
+        }
+        if (metadata.Geometry() != d->vectorGeometry[r])
+            throw std::runtime_error("a vector clip frame was made with different Analyse/Recalculate arguments than its first frame");
+        vectors[r].emplace(vectorFrame, job.nBlkX, job.nBlkY, d->prefix, vsapi);
+
+        const int ref = ReferenceFrame(n, d->vectorGeometry[r].deltaFrame, d->vi->numFrames);
+        if (ref < 0 || static_cast<float>(vectors[r]->CountAbove(static_cast<int64_t>(d->nSCD1 / depthScale))) > d->nSCD2)
+            continue;
+
+        const VSFrame *refFrame = vsapi->getFrameFilter(ref, d->super, frameCtx);
+        const FramePyramid refPyramid(refFrame, 0, d->prefix, vsapi, d->superGeometry);
+        refPlanes[r].emplace(refFrame, refPyramid, d->prefix, vsapi);
+        if (refPlanes[r]->nLumaPitch != centerPlanes.nLumaPitch || refPlanes[r]->nChromaPitch != centerPlanes.nChromaPitch)
+            throw std::runtime_error("the planes of the super clip differ in their pitch");
+
+        refIndex[job.nRefs] = r;
+        job.refs[job.nRefs++] = { &*refPlanes[r], &*vectors[r], 0.0f, static_cast<float>(d->userWeights[r + 1]) };
+    }
+
+    // One pass for luma and one for chroma, or only one if they have the same thresholds
+    bool same = true;
+    for (int r = 0; r < radius * 2; r++)
+        same = same && d->thSAD[r][0] == d->thSAD[r][1];
+    for (int pass = 0; pass < (same ? 1 : 2); pass++) {
+        for (int i = 0; i < job.nRefs; i++)
+            job.refs[i].thSAD = static_cast<float>(std::max<int64_t>(d->thSAD[refIndex[i]][pass], 0) / depthScale);
+
+        bool any = false;
+        for (int plane = 0; plane < d->vi->format.numPlanes; plane++) {
+            const bool now = d->process[plane] && (same || (plane > 0) == (pass > 0));
+            job.pDst[plane] = now ? vsapi->getWritePtr(dst, plane) : nullptr;
+            job.nDstPitch[plane] = vsapi->getStride(dst, plane);
+            any = any || now;
+        }
+        if (any && !FastDegrain(job))
+            throw std::runtime_error("Motion vector out of bounds; it would cause an out-of-bounds reference read");
+    }
+}
 
 template<int radius, typename PixelType>
 static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *instanceData, [[maybe_unused]] void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) noexcept {
@@ -155,6 +228,13 @@ static const VSFrame *VS_CC degrainGetFrame(int n, int activationReason, void *i
         bool isUsable[radius * 2] = {};
 
         try {
+            if constexpr (radius <= kFastMaxRadius) {
+                if (d->fast) {
+                    degrainFast<radius>(d, n, dst, frameCtx, vsapi);
+                    return dst;
+                }
+            }
+
             std::optional<MotionBlockPyramid> fgops[radius * 2];
             std::optional<FramePyramid> pRefGOF[radius * 2];
 
@@ -526,7 +606,8 @@ static void VS_CC degrainCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
         d->node = vsapi->mapGetNode(in, "clip", 0, nullptr);
         d->vi = vsapi->getVideoInfo(d->node);
 
-        FramePyramid super(d->super, d->prefix, vsapi);
+        FramePyramid super(d->super, d->prefix, vsapi, true);
+        d->fast = super.fast;
 
         int numVectors = vsapi->mapNumElements(in, "vectors");
         if (numVectors != radius * 2)
@@ -565,8 +646,8 @@ static void VS_CC degrainCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
             throw std::runtime_error("super clip is not compatible with the source clip");
 
         if (d->centerSuper) {
-            FramePyramid centerSuper(d->centerSuper, d->prefix, vsapi);
-            if (!centerSuper.IsCompatible(super))
+            FramePyramid centerSuper(d->centerSuper, d->prefix, vsapi, true);
+            if (centerSuper.fast != super.fast || !centerSuper.IsCompatible(super))
                 throw std::runtime_error("centersuper must be created with the same Super arguments as super");
             d->centerSuperGeometry = centerSuper.Geometry();
         }
@@ -626,6 +707,14 @@ static void VS_CC degrainCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
 
         // the buffers are set up for the first frame's vectors, which degrainGetFrame sizes its loops for
         const AnalysisGeometry &geometry = d->vectorGeometry[0];
+
+        if (d->fast) {
+            FastSuperPlanes::CheckFormat(*d->vi, geometry.blkSizeX, geometry.blkSizeY, geometry.overlapX, geometry.overlapY, super.nPel);
+            if (radius > kFastMaxRadius)
+                throw std::runtime_error("a super clip made with fast allows a radius of " + std::to_string(kFastMaxRadius) + " at most");
+            if (d->needsLimit[0] || d->needsLimit[1] || d->needsLimit[2])
+                throw std::runtime_error("a super clip made with fast has no limit");
+        }
 
         // accumulator is 1x pixel width for float (bytesPerSample 4), 2x for 8/16-bit integer.
         d->dstTempPitch = ((geometry.width + 15) / 16) * 16 * d->vi->format.bytesPerSample * (d->vi->format.bytesPerSample == 4 ? 1 : 2);
