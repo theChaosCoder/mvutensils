@@ -51,9 +51,11 @@ floatsad_sources = files('src/SADFunctions_Float.cpp')
 
 # fast=1. Its results don't depend on the instruction set, so multiplications and additions must not be fused in these.
 fast_sources = files(
+    'src/FastSearch.cpp',
     'src/FastSuper.cpp',
 )
 fast_avx2_sources = files(
+    'src/FastSearch_AVX2.cpp',
     'src/FastSuper_AVX2.cpp',
 )
 fast_args = ['-ffp-contract=off']

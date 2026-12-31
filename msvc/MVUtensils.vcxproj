@@ -103,6 +103,9 @@
     <ClInclude Include="..\src\CPU.h" />
     <ClInclude Include="..\src\DepanCompensatePlane.h" />
     <ClInclude Include="..\src\DepanShared.h" />
+    <ClInclude Include="..\src\FastSearch.h" />
+    <ClInclude Include="..\src\FastSearchShared.h" />
+    <ClInclude Include="..\src\FastSearch_NEON.h" />
     <ClInclude Include="..\src\FastSuper.h" />
     <ClInclude Include="..\src\FlowShared.h" />
     <ClInclude Include="..\src\MaskResize.h" />
@@ -186,6 +189,16 @@
     <ClCompile Include="..\src\FlowShared_AVX512.cpp">
       <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">AdvancedVectorExtensions512</EnableEnhancedInstructionSet>
       <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='Release|x64'">AdvancedVectorExtensions512</EnableEnhancedInstructionSet>
+    </ClCompile>
+    <ClCompile Include="..\src\FastSearch.cpp">
+      <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">/clang:-ffp-contract=off %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Release|x64'">/clang:-ffp-contract=off %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <ClCompile Include="..\src\FastSearch_AVX2.cpp">
+      <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+      <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='Release|x64'">AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+      <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">/clang:-ffp-contract=off %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Release|x64'">/clang:-ffp-contract=off %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile Include="..\src\FastSuper.cpp">
       <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">/clang:-ffp-contract=off %(AdditionalOptions)</AdditionalOptions>

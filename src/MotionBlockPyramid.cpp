@@ -7,6 +7,7 @@
 #include <cmath>
 #include <utility>
 #include "Common.h"
+#include "FastSearch.h"
 
 static constexpr VECTOR zeroMVCandidate = { 0, 0, 0 };
 
@@ -1408,6 +1409,11 @@ MotionBlockPyramid::MotionBlockPyramid(const FramePyramid &src, int nBlkSizeX, i
     if (nLevelCount < 1)
         throw MotionBlockPyramidError("the levels argument resolves to a non-positive level count");
 
+    if (src.fast) { // searched by FastVectorPlanes, only the metadata is needed
+        state = State::MetadataOnly;
+        return;
+    }
+
     pyramidLevels.resize(nLevelCount);
 
     for (int i = 0; i < nLevelCount; i++) {
@@ -1468,6 +1474,25 @@ void MotionBlockPyramid::LoadFrameData(const VSFrame *srcFrame, bool loadVectors
         return;
 
     if (loadVectors) {
+        const FastVectorPlanes fastVectors(srcFrame, nBlkX, nBlkY, prefix, vsapi);
+        if (fastVectors.x) {
+            pyramidLevels.resize(1);
+            pyramidLevels[0].Initialize(nBlkX, nBlkY, nBlkSizeX, nBlkSizeY, nPel, 0, true, chroma, nOverlapX, nOverlapY, xRatioUV, yRatioUV);
+
+            const int64_t pixelMax = (1 << std::min(16, bitsPerSample)) - 1;
+            auto &dest = pyramidLevels[0].vectors;
+            dest.resize(static_cast<size_t>(nBlkX) * nBlkY);
+            for (int by = 0; by < nBlkY; by++) {
+                const ptrdiff_t offset = by * fastVectors.stride;
+                for (int bx = 0; bx < nBlkX; bx++)
+                    dest[static_cast<size_t>(by) * nBlkX + bx] = { fastVectors.x[offset + bx], fastVectors.y[offset + bx], fastVectors.sad[offset + bx] * pixelMax / 255 };
+            }
+
+            ValidateVectors();
+            state = State::ReadyForRecalculate;
+            return;
+        }
+
         std::string vectorsProp = prefix + "AnalysisVectors";
         std::string sadProp = prefix + "AnalysisSAD";
 
@@ -1698,6 +1723,9 @@ void MotionBlockPyramid::RecalculateMVs(const FramePyramid &pSrcGOF, const Frame
 void MotionBlockPyramid::ExportFrameData(VSFrame *dst, const std::string &prefix, const VSAPI *vsapi) const noexcept {
     auto props = vsapi->getFramePropertiesRW(dst);
 
+    // Would be read in place of the vectors below
+    vsapi->mapDeleteKey(props, (prefix + "AnalysisField").c_str());
+
     vsapi->mapSetInt(props, (prefix + "AnalysisWidth").c_str(), nWidth, maReplace);
     vsapi->mapSetInt(props, (prefix + "AnalysisHeight").c_str(), nHeight, maReplace);
     vsapi->mapSetInt(props, (prefix + "AnalysisRealWidth").c_str(), nRealWidth, maReplace);
@@ -1705,7 +1733,7 @@ void MotionBlockPyramid::ExportFrameData(VSFrame *dst, const std::string &prefix
     vsapi->mapSetInt(props, (prefix + "AnalysisHPad").c_str(), nHPadding, maReplace);
     vsapi->mapSetInt(props, (prefix + "AnalysisVPad").c_str(), nVPadding, maReplace);
     vsapi->mapSetInt(props, (prefix + "AnalysisPel").c_str(), nPel, maReplace);
-    vsapi->mapSetInt(props, (prefix + "AnalysisLevels").c_str(), pyramidLevels.size(), maReplace);
+    vsapi->mapSetInt(props, (prefix + "AnalysisLevels").c_str(), std::max<size_t>(pyramidLevels.size(), 1), maReplace);
     vsapi->mapSetInt(props, (prefix + "AnalysisChroma").c_str(), chroma, maReplace);
     vsapi->mapSetInt(props, (prefix + "AnalysisXRatioUV").c_str(), xRatioUV, maReplace);
     vsapi->mapSetInt(props, (prefix + "AnalysisYRatioUV").c_str(), yRatioUV, maReplace);

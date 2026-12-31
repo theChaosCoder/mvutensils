@@ -3,6 +3,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 
 #include <VapourSynth4.h>
@@ -10,6 +11,7 @@
 #include "Common.h"
 #include "SuperPyramid.h"
 #include "MotionBlockPyramid.h"
+#include "FastSearch.h"
 
 
 struct AnalyseData {
@@ -46,6 +48,9 @@ struct AnalyseData {
     int levels;
     bool chroma;
 
+    bool fast; // the super clip was made with fast=1
+    FastSearchParams fastParams;
+
     std::string prefix;
     SuperGeometry superGeometry;
 
@@ -74,19 +79,28 @@ static const VSFrame *VS_CC analyseGetFrame(int n, int activationReason, void *i
     } else if (activationReason == arAllFramesReady) {
         try {
             const VSFrame *src = vsapi->getFrameFilter(n, d->node, frameCtx);
-            FramePyramid srcFramePyramid(src, -1, d->prefix, vsapi, d->superGeometry);
+            const int loadLevels = d->fast ? 0 : -1;
+            FramePyramid srcFramePyramid(src, loadLevels, d->prefix, vsapi, d->superGeometry);
 
             MotionBlockPyramid vectorFields(srcFramePyramid, d->nBlkSizeX, d->nBlkSizeY, d->nOverlapX, d->nOverlapY, d->levels, d->chroma, d->deltaFrame);
 
+            std::optional<FastVectorPlanes> fastVectors;
+
             if (nref >= 0) {
                 const VSFrame *ref = vsapi->getFrameFilter(nref, d->node, frameCtx);
-                FramePyramid refFramePyramid(ref, -1, d->prefix, vsapi, d->superGeometry);
+                FramePyramid refFramePyramid(ref, loadLevels, d->prefix, vsapi, d->superGeometry);
 
-                vectorFields.SearchMVs(srcFramePyramid, refFramePyramid, d->searchType, d->nSearchParam, d->nPelSearch, d->nLambda, d->lsad, d->pnew, d->plevel, d->global, d->useSatd, d->pzero, d->pglobal, d->badSAD, d->badrange, d->meander, d->tryMany, d->chroma);
+                if (d->fast)
+                    fastVectors.emplace(FastSuperPlanes(src, srcFramePyramid, d->prefix, vsapi), FastSuperPlanes(ref, refFramePyramid, d->prefix, vsapi),
+                        vectorFields.nBlkX, vectorFields.nBlkY, d->fastParams, vectorFields.chroma, core, vsapi);
+                else
+                    vectorFields.SearchMVs(srcFramePyramid, refFramePyramid, d->searchType, d->nSearchParam, d->nPelSearch, d->nLambda, d->lsad, d->pnew, d->plevel, d->global, d->useSatd, d->pzero, d->pglobal, d->badSAD, d->badrange, d->meander, d->tryMany, d->chroma);
             }
 
             VSFrame *dst = vsapi->copyFrame(src, core);
             vectorFields.ExportFrameData(dst, d->prefix, vsapi);
+            if (fastVectors)
+                fastVectors->ExportFrameData(dst, d->prefix);
 
             return dst;
 
@@ -114,8 +128,9 @@ static void VS_CC analyseCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
         d->node = vsapi->mapGetNode(in, "super", 0, nullptr);
         d->vi = vsapi->getVideoInfo(d->node);
 
-        FramePyramid super(d->node, d->prefix, vsapi);
+        FramePyramid super(d->node, d->prefix, vsapi, true);
         d->superGeometry = super.Geometry();
+        d->fast = super.fast;
 
         GetHVPairArgument(d->nBlkSizeX, d->nBlkSizeY, "blksize", super.nBlkSizeX, super.nBlkSizeY, in, vsapi);
         GetHVPairArgument(d->nOverlapX, d->nOverlapY, "overlap", super.nOverlapX, super.nOverlapY, in, vsapi);
@@ -154,6 +169,7 @@ static void VS_CC analyseCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
             d->nLambda = 1000;
         if (d->nLambda < 0)
             throw std::runtime_error("mvlambda must be non-negative");
+        const int64_t mvlambda = d->nLambda;
 
         // Read saturated (like lsad/badSAD), so the later blockArea/64 and pixelMax/255 scalings can never
         // overflow int64. Multiply before dividing so small blocks keep a non-zero lambda.
@@ -165,6 +181,7 @@ static void VS_CC analyseCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
 
         if (d->lsad < 0)
             throw std::runtime_error("lsad must be non-negative");
+        const int64_t lsad = d->lsad;
 
         d->plevel = vsapi->mapGetIntSaturated(in, "plevel", 0, &err);
         if (err)
@@ -235,6 +252,17 @@ static void VS_CC analyseCreate(const VSMap *in, VSMap *out, [[maybe_unused]] vo
             throw std::runtime_error("delta must be at least " + std::to_string(-std::numeric_limits<int>::max()));
 
         MotionBlockPyramid DryRun(super, d->nBlkSizeX, d->nBlkSizeY, d->nOverlapX, d->nOverlapY, d->levels, d->chroma, d->deltaFrame);
+
+        if (d->fast) {
+            FastSuperPlanes::CheckFormat(*d->vi, d->nBlkSizeX, d->nBlkSizeY, d->nOverlapX, d->nOverlapY, super.nPel);
+            if (d->useSatd)
+                throw std::runtime_error("a super clip made with fast has no satd");
+
+            // The defaults of the arguments stand for those of the fast search
+            d->fastParams.lambda = static_cast<int>(std::min<int64_t>(mvlambda, 20000)) * d->fastParams.lambda / 1000;
+            d->fastParams.lsad = std::max(static_cast<int>(std::min<int64_t>(lsad, 16000)) * d->fastParams.lsad / 400, 1);
+            d->fastParams.nReach = std::min({ kFastReach, super.nHPad[0], super.nVPad[0] });
+        }
 
     } catch (const std::exception &e) {
         vsapi->mapSetError(out, ("Analyse: " + std::string(e.what())).c_str());
