@@ -31,6 +31,7 @@ struct SuperGeometry {
     int width = 0, height = 0, realWidth = 0, realHeight = 0, hPad = 0, vPad = 0, blkSizePadX = 0, blkSizePadY = 0;
     int pel = 0, xRatioUV = 0, yRatioUV = 0, bitsPerSample = 0, levels = 0;
     bool chroma = false;
+    bool fast = false;
     bool operator==(const SuperGeometry &) const = default;
 };
 
@@ -189,13 +190,16 @@ public:
 
     int bitsPerSample = -1;
 
+    bool fast = false; // Made with fast=1: there are no pyramidLevels, the planes are in FastSuperPlanes (see FastSuper.h)
+
 private:
     const VSFrame *serializedData = nullptr;
     const VSAPI *vsapi;
     void FreeFrames() noexcept;
-    void LoadFrameData(const VSFrame *srcFrame, int maxLevel, const std::string &prefix);
+    void LoadFrameData(const VSFrame *srcFrame, int maxLevel, const std::string &prefix, bool acceptFast);
     void GeneratePelPlanes(SharpParam sharp, const VSAPI *vsapi);
     void SetExternalPelPlanes(const VSFrame *srcFrame, const VSFrame *pelFrame, const VSAPI *vsapi);
+    void InitGeometry(const VSFrame *srcFrame, int levels, int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, int hPad, int vPad, int pel, const VSAPI *vsapi);
     void SharedInit(const VSFrame *srcFrame, int levels, int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, int hPad, int vPad, RFilterParam rFilter, int pel, VSCore *core, const VSAPI *vsapi);
 public:
     // Constructor to build from source frame with generated subpel frame, does not take ownership of srcFrame
@@ -203,15 +207,19 @@ public:
     // Constructor to build from source frame with supplied subpel frame, does not take ownership of srcFrame
     FramePyramid(const VSFrame *srcFrame, int levels, int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, int hPad, int vPad, RFilterParam rFilter, int pel, const VSFrame *pelFrame, VSCore *core, const VSAPI *vsapi);
 
+    // Constructor for the geometry of a super clip made with fast=1, which has no pyramid levels
+    FramePyramid(const VSFrame *srcFrame, int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, int hPad, int vPad, int pel, const VSAPI *vsapi);
+
     // Constructor to reconstruct from frame properties, takes ownership of srcFrame and free it even if the constructor throws
     // You can pass maxLevel = -1 to load all levels, maxLevel = 0 to load only metadata and no planes, maxLevel > 0 to load that many levels, note that only analyse uses more than 1 level
+    // Throws for a super clip made with fast=1 unless only the metadata is asked for
     FramePyramid(const VSFrame *srcFrame, int maxLevel, const std::string &prefix, const VSAPI *vsapi);
     // The same, and the frame must match expected: the geometry of the super clip's first frame that the consumer set
     // itself up for (a spliced clip can mix differently made supers)
     FramePyramid(const VSFrame *srcFrame, int maxLevel, const std::string &prefix, const VSAPI *vsapi, const SuperGeometry &expected);
 
-    // Constructor to load metadata from a node and do nothing else
-    FramePyramid(VSNode *node, const std::string &prefix, const VSAPI *vsapi);
+    // Constructor to load metadata from a node and do nothing else. Filters that can't work with a super clip made with fast=1 don't accept it
+    FramePyramid(VSNode *node, const std::string &prefix, const VSAPI *vsapi, bool acceptFast = false);
 
     ~FramePyramid();
 

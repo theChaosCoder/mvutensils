@@ -49,6 +49,15 @@ avx512_sources = files(
 # else. On x86 the AVX2/AVX-512 hand kernels (in the avx2/avx512 libs, NOT fast-math) override it.
 floatsad_sources = files('src/SADFunctions_Float.cpp')
 
+# fast=1. Its results don't depend on the instruction set, so multiplications and additions must not be fused in these.
+fast_sources = files(
+    'src/FastSuper.cpp',
+)
+fast_avx2_sources = files(
+    'src/FastSuper_AVX2.cpp',
+)
+fast_args = ['-ffp-contract=off']
+
 main_sources = files(
     'src/Analyse.cpp',
     'src/Compensate.cpp',
@@ -129,6 +138,18 @@ if host_machine.cpu_family() == 'x86_64'
             kwargs: common_kwargs,
         )
 
+        vlibs += static_library('fast_' + tag,
+            fast_sources,
+            cpp_args: march_levels[g.to_string()] + fast_args,
+            kwargs: common_kwargs,
+        )
+
+        vlibs += static_library('fast_avx2_kernels_' + tag,
+            fast_avx2_sources,
+            cpp_args: march_levels[avx2_level.to_string()] + fast_args,
+            kwargs: common_kwargs,
+        )
+
         shared_module(v['name'],
             main_sources,
             cpp_args: march_levels[g.to_string()],
@@ -151,10 +172,16 @@ else
         kwargs: common_kwargs,
     )
 
+    fast = static_library('fast',
+        fast_sources,
+        cpp_args: fast_args,
+        kwargs: common_kwargs,
+    )
+
     shared_module('mvutensils',
         main_sources,
         dependencies: deps,
-        link_with: floatsad,
+        link_with: [floatsad, fast],
         install: true,
         install_dir: install_dir,
         name_prefix: '',

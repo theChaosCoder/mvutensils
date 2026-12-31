@@ -818,7 +818,7 @@ void PyramidPlane::FromExternalPelPlanes(const VSFrame *pelFrame, int pel, int h
         pPlane[i] = vsapi->getReadPtr(pelFrame, 0) + i * subPelPlaneOffset;
 }
 
-void FramePyramid::SharedInit(const VSFrame *srcFrame, int levels, int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, int hPad, int vPad, RFilterParam rFilter, int pel, VSCore *core, const VSAPI *vsapi) {
+void FramePyramid::InitGeometry(const VSFrame *srcFrame, int levels, int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, int hPad, int vPad, int pel, const VSAPI *vsapi) {
     this->vsapi = vsapi;
 
     if (!srcFrame)
@@ -835,8 +835,6 @@ void FramePyramid::SharedInit(const VSFrame *srcFrame, int levels, int nBlkSizeX
     this->nOverlapX = nOverlapX;
     this->nOverlapY = nOverlapY;
     nPel = pel;
-
-    pyramidLevels.resize(levels);
     nLevels = levels;
 
     const VSVideoFormat *srcFormat = vsapi->getVideoFrameFormat(srcFrame);
@@ -875,6 +873,13 @@ void FramePyramid::SharedInit(const VSFrame *srcFrame, int levels, int nBlkSizeX
         nBlkSizePadX[plane] = nWidth[plane] - nRealWidth[plane];
         nBlkSizePadY[plane] = nHeight[plane] - nRealHeight[plane];
     }
+}
+
+void FramePyramid::SharedInit(const VSFrame *srcFrame, int levels, int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, int hPad, int vPad, RFilterParam rFilter, int pel, VSCore *core, const VSAPI *vsapi) {
+    InitGeometry(srcFrame, levels, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, hPad, vPad, pel, vsapi);
+
+    pyramidLevels.resize(levels);
+    const VSVideoFormat *srcFormat = vsapi->getVideoFrameFormat(srcFrame);
 
     size_t tempBufferSize = static_cast<size_t>(nWidth[0]) * srcFormat->bytesPerSample * 8;
     MvuAlignedPtr tempBuffer = mvu_make_aligned<uint8_t>(tempBufferSize);
@@ -912,7 +917,12 @@ FramePyramid::FramePyramid(const VSFrame *srcFrame, int levels, int nBlkSizeX, i
         SetExternalPelPlanes(srcFrame, pelFrame, vsapi);
 }
 
-void FramePyramid::LoadFrameData(const VSFrame *srcFrame, int maxLevel, const std::string &prefix) {
+FramePyramid::FramePyramid(const VSFrame *srcFrame, int nBlkSizeX, int nBlkSizeY, int nOverlapX, int nOverlapY, int hPad, int vPad, int pel, const VSAPI *vsapi)
+: fast(true) {
+    InitGeometry(srcFrame, 1, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, hPad, vPad, pel, vsapi);
+}
+
+void FramePyramid::LoadFrameData(const VSFrame *srcFrame, int maxLevel, const std::string &prefix, bool acceptFast) {
     if (!srcFrame)
         throw SuperPyramidError("Invalid source frame");
 
@@ -946,6 +956,10 @@ void FramePyramid::LoadFrameData(const VSFrame *srcFrame, int maxLevel, const st
             || nVPad[0] < 1 || nHPad[0] < 1 || nRealHeight[0] < 1 || nRealWidth[0] < 1 || nLevels < 1 || (nPel != 1 && nPel != 2 && nPel != 4)
             || bitsPerSample < 8 || (bitsPerSample > 16 && bitsPerSample != 32) || (chroma && (nHPad[0] % xRatioUV || nVPad[0] % yRatioUV)))
             throw SuperPyramidError("Invalid super frame metadata");
+
+        fast = !!vsapi->mapGetInt(props, (prefix + "SuperFast").c_str(), 0, &err);
+        if (fast && !acceptFast)
+            throw SuperPyramidError("a super clip made with fast works with Analyse, AnalyseMany and Degrain only");
 
         if (chroma) {
             nWidth[1] = nWidth[0] / xRatioUV;
@@ -1024,7 +1038,7 @@ void FramePyramid::LoadFrameData(const VSFrame *srcFrame, int maxLevel, const st
 
 FramePyramid::FramePyramid(const VSFrame *srcFrame, int maxLevel, const std::string &prefix, const VSAPI *vsapi)
 : vsapi(vsapi) {
-    LoadFrameData(srcFrame, maxLevel, prefix);
+    LoadFrameData(srcFrame, maxLevel, prefix, maxLevel == 0);
 }
 
 // The delegated constructor has completed, so a throw here runs the destructor, which frees the frames
@@ -1034,7 +1048,7 @@ FramePyramid::FramePyramid(const VSFrame *srcFrame, int maxLevel, const std::str
         throw SuperPyramidError("a super clip frame was made with different Super arguments than its first frame");
 }
 
-FramePyramid::FramePyramid(VSNode *node, const std::string &prefix, const VSAPI *vsapi)
+FramePyramid::FramePyramid(VSNode *node, const std::string &prefix, const VSAPI *vsapi, bool acceptFast)
     : vsapi(vsapi) {
 
     char errorMsg[ERROR_SIZE] = {};
@@ -1042,7 +1056,7 @@ FramePyramid::FramePyramid(VSNode *node, const std::string &prefix, const VSAPI 
     if (!srcFrame)
         throw std::runtime_error("Failed to retrieve first frame from super clip. Error message: " + std::string(errorMsg));
 
-    LoadFrameData(srcFrame, 0, prefix);
+    LoadFrameData(srcFrame, 0, prefix, acceptFast);
 }
 
 void FramePyramid::FreeFrames() noexcept {
@@ -1106,6 +1120,8 @@ void FramePyramid::ExportFrameData(VSFrame *dst, const std::string &prefix) cons
 
     // The source frame may carry the planes of an earlier Super call, which readers would find first
     for (int level = 0; vsapi->mapDeleteKey(props, (prefix + "SuperLevel" + std::to_string(level)).c_str()); level++) {}
+    for (const char *key : { "SuperFast", "SuperWhole", "SuperEight", "SuperMeans" })
+        vsapi->mapDeleteKey(props, (prefix + key).c_str());
 
     for (size_t level = 0; level < pyramidLevels.size(); level++) {
         for (int plane = 0; plane < (chroma ? 3 : 1); plane++) {
@@ -1121,7 +1137,7 @@ void FramePyramid::ExportFrameData(VSFrame *dst, const std::string &prefix) cons
     vsapi->mapSetInt(props, (prefix + "SuperHPad").c_str(), nHPad[0], maReplace);
     vsapi->mapSetInt(props, (prefix + "SuperVPad").c_str(), nVPad[0], maReplace);
     vsapi->mapSetInt(props, (prefix + "SuperPel").c_str(), nPel, maReplace);
-    vsapi->mapSetInt(props, (prefix + "SuperLevels").c_str(), pyramidLevels.size(), maReplace);
+    vsapi->mapSetInt(props, (prefix + "SuperLevels").c_str(), nLevels, maReplace);
     vsapi->mapSetInt(props, (prefix + "SuperChroma").c_str(), chroma, maReplace);
     vsapi->mapSetInt(props, (prefix + "SuperXRatioUV").c_str(), xRatioUV, maReplace);
     vsapi->mapSetInt(props, (prefix + "SuperYRatioUV").c_str(), yRatioUV, maReplace);
@@ -1145,7 +1161,7 @@ bool FramePyramid::IsCompatible(const FramePyramid &other) const noexcept {
 
 SuperGeometry FramePyramid::Geometry() const noexcept {
     return { nWidth[0], nHeight[0], nRealWidth[0], nRealHeight[0], nHPad[0], nVPad[0], nBlkSizePadX[0], nBlkSizePadY[0],
-        nPel, xRatioUV, yRatioUV, bitsPerSample, nLevels, chroma };
+        nPel, xRatioUV, yRatioUV, bitsPerSample, nLevels, chroma, fast };
 }
 
 bool FramePyramid::IsCompatibleWithSource(const VSVideoInfo *vi) const noexcept {

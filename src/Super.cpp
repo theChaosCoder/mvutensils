@@ -7,6 +7,7 @@
 #include <VSHelper4.h>
 
 #include "SuperPyramid.h"
+#include "FastSuper.h"
 #include "Common.h"
 
 
@@ -27,6 +28,8 @@ struct SuperData {
     int nBlkSizeY;
     int nOverlapX;
     int nOverlapY;
+
+    bool fast;
 
     std::string prefix;
 
@@ -56,7 +59,12 @@ static const VSFrame *VS_CC superGetFrame(int n, int activationReason, void *ins
             src = vsapi->getFrameFilter(n, d->node, frameCtx);
             dst = vsapi->copyFrame(src, core);
 
-            if (d->pelclip) {
+            if (d->fast) {
+                FramePyramid pyramid(src, d->nBlkSizeX, d->nBlkSizeY, d->nOverlapX, d->nOverlapY, d->nHPad, d->nVPad, d->nPel, vsapi);
+                FastSuperPlanes planes(src, pyramid, core, vsapi);
+                pyramid.ExportFrameData(dst, d->prefix);
+                planes.ExportFrameData(dst, d->prefix);
+            } else if (d->pelclip) {
                 srcPel = vsapi->getFrameFilter(n, d->pelclip, frameCtx);
                 FramePyramid pyramid(src, d->nLevels, d->nBlkSizeX, d->nBlkSizeY, d->nOverlapX, d->nOverlapY, d->nHPad, d->nVPad, d->rfilter, d->nPel, srcPel, core, vsapi);
                 vsapi->freeFrame(srcPel);
@@ -144,6 +152,14 @@ static void VS_CC superCreate(const VSMap *in, VSMap *out, [[maybe_unused]] void
 
         CheckBlkSize(d->nBlkSizeX, d->nBlkSizeY, d->nOverlapX, d->nOverlapY, d->vi.format.subSamplingW, d->vi.format.subSamplingH);
 
+        d->fast = !!vsapi->mapGetInt(in, "fast", 0, &err);
+        if (d->fast) {
+            FastSuperPlanes::CheckFormat(d->vi, d->nBlkSizeX, d->nBlkSizeY, d->nOverlapX, d->nOverlapY, d->nPel);
+
+            if (vsapi->mapNumElements(in, "pelclip") > 0)
+                throw std::runtime_error("fast makes half pixels by itself and has no use for pelclip");
+        }
+
         int nLevelsMax = FramePyramid::GetMaxLevelsForBlockSize(d->vi.width, d->vi.height, xRatioUV, yRatioUV, d->nBlkSizeX, d->nBlkSizeY, d->nOverlapX, d->nOverlapY, d->nHPad, d->nVPad);
 
         if (d->nLevels <= 0 || d->nLevels > nLevelsMax)
@@ -192,7 +208,8 @@ void superRegister(VSPlugin *plugin, const VSPLUGINAPI *vspapi) noexcept {
                  "rfilter:int:opt;"
                  "pel:int:opt;"
                  "pelclip:vnode:opt;"
-                 "prefix:data:opt;",
+                 "prefix:data:opt;"
+                 "fast:int:opt;",
                  "clip:vnode;",
                  superCreate, nullptr, plugin);
 }
