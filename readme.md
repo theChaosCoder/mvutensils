@@ -36,6 +36,8 @@ and adds full high-bit-depth and float support.
   graphs coexist on one clip.
 * Motion vectors are stored as frame properties: `<prefix>AnalysisVectors` (an int array where the
   low 32 bits hold *x* and the high 32 bits hold *y*) and `<prefix>AnalysisSAD` (the per-block SAD).
+  Only [fast denoising](#fast-denoising) stores them differently, as `<prefix>AnalysisField`: a GRAY16 frame with one
+  sample per block that holds, one below the other, *x* and *y* as signed numbers and the SAD of 8 bit samples.
 * On x86-64 the plugin is built for several instruction-set levels (baseline, AVX2 and znver4) and the
   matching build is loaded for the running CPU. Most of the SIMD gain comes from that choice — the
   `Degrain` kernels in particular are plain auto-vectorized C, so their width is whatever the loaded
@@ -155,7 +157,7 @@ Prepares a clip for motion estimation: it pads the frame, optionally generates s
 (`pel`) planes, and builds the hierarchical pyramid used by `Analyse`.
 
 ```py
-core.mvu.Super(vnode clip, int[] blksize, int[] overlap[, int[] pad=[16, 16], int pel=2, int sharp=2, int rfilter=1, bint onelevel=False, vnode pelclip=None, str prefix="MVUtensils"])
+core.mvu.Super(vnode clip, int[] blksize, int[] overlap[, int[] pad=[16, 16], int pel=2, int sharp=2, int rfilter=1, bint onelevel=False, vnode pelclip=None, str prefix="MVUtensils", bint fast=False])
 ```
 
 | Parameter | Type | Options (Default) | Description |
@@ -169,10 +171,35 @@ core.mvu.Super(vnode clip, int[] blksize, int[] overlap[, int[] pad=[16, 16], in
 | rfilter | int | 0–2 (1) | Pyramid downscale filter: 0 = simple average, 1 = bilinear, 2 = cubic. |
 | onelevel | bint | (False) | Generate every hierarchical level. Only `Analyse` uses more than one level, if the super clip is only passed to other functions set it to `True` to save memory and a small speedup. |
 | pelclip | vnode | (None) | Optional externally-supplied sub-pixel clip instead of generating one internally, `pel` times as wide and high as `clip`. Can't be used with `pel=1`, which has no sub-pixel positions. |
+| fast | bint | (False) | Prepare the clip for a much faster denoising chain, with some restrictions. See [fast denoising](#fast-denoising). |
 
 > **Porting:** `blksize`/`overlap` were optional in mvtools and are now **mandatory** because the
 > super clip pads itself to make edge blocks valid. `hpad`/`vpad` became `pad=[h, v]`, and `levels`
 > became the boolean `onelevel`. `pelclip` with `pel=1` is an error instead of being ignored.
+
+### Fast denoising
+
+`Super(fast=True)` selects another search and another `Degrain`, which denoise about as well. Together they are several
+times faster on x86-64 processors with AVX2 and on 64 bit ARM, but slower than the normal ones on x86-64 processors without
+AVX2. The rest of the chain stays the same, `Analyse` and `Degrain` recognise the super clip:
+
+```py
+super = core.mvu.Super(clip, blksize=16, overlap=8, fast=True)
+vectors = core.mvu.AnalyseMany(super, radius=2)
+clip = core.mvu.Degrain(clip, super, vectors)
+```
+
+* The clip must be GRAY or YUV420 with 8–16 bits and up to 16384 pixels wide and high, with `blksize=16`, `overlap=8` and
+  `pel=2`. `sharp`, `rfilter` and `onelevel` have no effect, `pelclip` is an error.
+* The super clip only works with `Analyse`, `AnalyseMany` and `Degrain`, and this `Degrain` only with vectors that were found
+  in such a super clip. The vectors themselves work everywhere, so filters like `FlowInter` can use them together with a
+  normal super clip that has the same `blksize`, `overlap`, `pel` and `pad`.
+* `Analyse` tries every vector on several blocks at once, on the means of 2×2 pixels and always in 8 bits, and derives half
+  pixels from the SADs around the best vector. Of its arguments `mvlambda`, `lsad`, `chroma` and `delta` count, `satd` and
+  more than one of `levels` are errors, and the others have no effect. `chroma` only changes the SADs that the vectors get,
+  the search looks at luma.
+* `Degrain` works on cells of 8×8 pixels. Each becomes the mean of what the four blocks over it predict, without overlap
+  windows. The radius may be 1–4, `limit` is an error.
 
 ## Analyse
 

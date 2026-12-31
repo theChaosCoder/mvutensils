@@ -51,6 +51,8 @@ Changes
 
     * pelclip together with pel=1 is an error, it used to be ignored
 
+    * Added fast, which selects a much faster search and Degrain for 8-16 bit GRAY and YUV420 clips with blksize=16, overlap=8 and pel=2. Such a super clip only works with Analyse, AnalyseMany and Degrain
+
     * With pel=4 the last row and column of the quarter-pel planes are computed like the rest, as if the padding went on, instead of being left with whatever the frame's memory held
 
 * Analyse/Recalculate:    
